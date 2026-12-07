@@ -468,9 +468,22 @@ impl Render for Field {
             .on_action(cx.listener(|field, _: &EditorRedo, window, cx| {
                 field.state.redo(); field.changed(Ok(()), window, cx); cx.stop_propagation();
             }))
-            .child(gpui::canvas(move |bounds, window, cx| entity.read(cx).make_layout(bounds, window, cx),
-                move |bounds, layout, window, cx| {
-                    let field = paint_entity.read(cx);
+            .child({
+                let move_listener = cx.listener(|field, event: &gpui::MouseMoveEvent, _, cx| {
+                    if !field.dragging_scrollbar { return; }
+                    if event.pressed_button == Some(MouseButton::Left) {
+                        field.scroll_to(event.position, cx);
+                        cx.stop_propagation();
+                    } else {
+                        field.dragging_scrollbar = false;
+                    }
+                });
+                gpui::canvas(move |bounds, window, cx| entity.read(cx).make_layout(bounds, window, cx),
+                    move |bounds, layout, window, cx| {
+                        window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, window, cx| {
+                            if phase == gpui::DispatchPhase::Capture { move_listener(event, window, cx); }
+                        });
+                        let field = paint_entity.read(cx);
                     if layout.revision != field.state.display_revision() { return; }
                     let focus = field.focus.clone();
                     let selection = field.state.selection();
@@ -525,7 +538,8 @@ impl Render for Field {
                         field.reveal = false;
                         field.layout = Some(layout);
                     });
-                }).w_full().h_full())
+                }).w_full().h_full()
+            })
             .when_some(self.error.clone(), |field, error| field.aria_description(error))
     }
 }

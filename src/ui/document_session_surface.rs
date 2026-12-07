@@ -174,23 +174,30 @@ impl MatrixWindow {
         let Some(store) = &self.settings_store else {
             return Ok(());
         };
+        let limit = self.workspace.recent_files_limit();
         let paths = serde_json::to_value(self.workspace.recently_closed())?;
         self.preferences.settings["recent_files"] = paths.clone();
-        self.preferences.settings["recent_files_limit"] = self.workspace.recent_files_limit().into();
+        self.preferences.settings["recent_files_limit"] = limit.into();
+        if self.preferences.files.persisted_recent_files.as_ref() == Some(&(paths.clone(), limit)) {
+            return Ok(());
+        }
         let settings = store.load_settings()?;
         if settings.get("recent_files") == Some(&paths)
             && settings
                 .get("recent_files_limit")
                 .and_then(serde_json::Value::as_u64)
-                == Some(self.workspace.recent_files_limit() as u64)
+                == Some(limit as u64)
         {
+            self.preferences.files.persisted_recent_files = Some((paths, limit));
             return Ok(());
         }
+        let persisted_paths = paths.clone();
         store.update_settings(|settings| {
             settings["recent_files"] = paths;
-            settings["recent_files_limit"] = self.workspace.recent_files_limit().into();
+            settings["recent_files_limit"] = limit.into();
             Ok(())
         })?;
+        self.preferences.files.persisted_recent_files = Some((persisted_paths, limit));
         Ok(())
     }
 
@@ -583,13 +590,16 @@ impl MatrixWindow {
         snapshot["document_map_visible"] = serde_json::json!(self.document_map.visible);
         snapshot["panels"] = self.capture_panel_state()?;
         super::preferences_surface::write_value(&mut self.preferences.settings,"multiInst.panelState",snapshot["panels"].clone())?;
-        if let Some(store) = &self.settings_store {
+        if let Some(store) = &self.settings_store
+            && self.preferences.files.persisted_panel_state.as_ref() != Some(&snapshot["panels"])
+        {
             let settings = store.load_settings()?;
             if settings["multiInst"]["panelState"] != snapshot["panels"] {
                 store.update_settings(|settings| {
                     super::preferences_surface::write_value(settings,"multiInst.panelState",snapshot["panels"].clone())
                 })?;
             }
+            self.preferences.files.persisted_panel_state = Some(snapshot["panels"].clone());
         }
         self.workspace
             .set_session_ui(snapshot)

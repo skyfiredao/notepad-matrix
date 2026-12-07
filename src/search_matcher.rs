@@ -15,7 +15,6 @@ pub(crate) struct Captures<'a> {
     groups: Vec<CapturedRange<'a>>,
     last_closed: Option<usize>,
     names: &'a BTreeMap<String, Vec<usize>>,
-    named_groups: &'a BTreeMap<u32, Vec<usize>>,
     prefix: CapturedRange<'a>,
     suffix: CapturedRange<'a>,
 }
@@ -64,7 +63,7 @@ impl<'a> Captures<'a> {
     }
 
     pub(crate) fn name(&self, name: &str) -> Option<Match<'_>> {
-        self.named_groups.get(&capture_name_hash(name))?.iter().find_map(|&index| self.get(index).filter(|value| value.matched()))
+        self.names.get(name)?.iter().find_map(|&index| self.get(index).filter(|value| value.matched()))
     }
 
     pub(crate) fn last_closed(&self) -> Option<Match<'_>> {
@@ -190,9 +189,14 @@ impl Matcher {
                 _ => {}
             }
         }
+        let mut name_ids = BTreeMap::<String, u32>::new();
         let mut named_groups = BTreeMap::<u32, Vec<usize>>::new();
-        for (name, index) in parser.name_order { named_groups.entry(capture_name_hash(&name)).or_default().push(index); }
-        let program = Program::compile(&parser.nodes, root, parser.groups.len(), &named_groups, &traits, !match_case)?;
+        for (name, index) in parser.name_order {
+            let next_id = 0x40000000u32.saturating_add(name_ids.len() as u32);
+            let id = *name_ids.entry(name).or_insert(next_id);
+            named_groups.entry(id).or_default().push(index);
+        }
+        let program = Program::compile(&parser.nodes, root, parser.groups.len(), &name_ids, &named_groups, &traits, !match_case)?;
         Ok(Self { program, names: parser.names, named_groups, traits })
     }
 
@@ -206,7 +210,7 @@ impl Matcher {
         let prefix = CapturedRange::new(first.clone(), vm.results.groups[0].start.clone(), !input.same(&first, &vm.results.groups[0].start));
         let end = input.end_cursor()?;
         let suffix = CapturedRange::new(vm.results.groups[0].end.clone(), end.clone(), !input.same(&vm.results.groups[0].end, &end));
-        Ok(Some(Captures { input, groups, last_closed: vm.results.last_closed, names: &self.names, named_groups: &self.named_groups, prefix, suffix }))
+        Ok(Some(Captures { input, groups, last_closed: vm.results.last_closed, names: &self.names, prefix, suffix }))
     }
 
 }
@@ -266,9 +270,8 @@ impl Parser {
     }
     fn validate_reference(&self, reference: &Reference) -> Result<(), String> {
         let valid = match reference {
-            Reference::Number(index) if *index < 0x40000000 => *index < self.groups.len(),
-            Reference::Number(index) => self.names.keys().any(|candidate| capture_name_hash(candidate) == *index as u32),
-            Reference::Name(name) => self.names.keys().any(|candidate| capture_name_hash(candidate) == capture_name_hash(name)),
+            Reference::Number(index) => *index < self.groups.len(),
+            Reference::Name(name) => self.names.contains_key(name),
         };
         if valid { Ok(()) } else { Err(self.error("Found a backreference to a non-existant sub-expression.")) }
     }
@@ -784,6 +787,7 @@ struct Program {
 struct ProgramBuilder<'a> {
     nodes: &'a [Node],
     traits: &'a UnitTraits,
+    name_ids: &'a BTreeMap<String, u32>,
     names: &'a BTreeMap<u32, Vec<usize>>,
     instructions: Vec<Instruction>,
     groups: Vec<usize>,
@@ -805,16 +809,16 @@ enum CompileAction {
 }
 
 impl Program {
-    fn compile(nodes: &[Node], root: usize, groups: usize, names: &BTreeMap<u32, Vec<usize>>, traits: &UnitTraits, casei: bool) -> Result<Self, String> {
-        let mut builder = ProgramBuilder { nodes, traits, names, instructions: Vec::new(), groups: vec![usize::MAX; groups], casei, repeat_id: 0, calls: Vec::new() };
+    fn compile(nodes: &[Node], root: usize, groups: usize, name_ids: &BTreeMap<String, u32>, names: &BTreeMap<u32, Vec<usize>>, traits: &UnitTraits, casei: bool) -> Result<Self, String> {
+        let mut builder = ProgramBuilder { nodes, traits, name_ids, names, instructions: Vec::new(), groups: vec![usize::MAX; groups], casei, repeat_id: 0, calls: Vec::new() };
         builder.groups[0] = builder.emit(Instruction::Open { mark: 0, casei });
         builder.node(root)?;
         builder.emit(Instruction::Match);
         for (pc, reference) in &builder.calls {
             let group = match reference {
                 Reference::Number(group) if *group < 0x40000000 => Some(*group),
-                Reference::Number(hash) => builder.names.get(&(*hash as u32)).and_then(|groups| groups.first().copied()),
-                Reference::Name(name) => builder.names.get(&capture_name_hash(name)).and_then(|groups| groups.first().copied()),
+                Reference::Number(id) => builder.names.get(&(*id as u32)).and_then(|groups| groups.first().copied()),
+                Reference::Name(name) => builder.name_ids.get(name).and_then(|id| builder.names.get(id)).and_then(|groups| groups.first().copied()),
             }.filter(|&group| group < builder.groups.len() && builder.groups[group] != usize::MAX)
                 .ok_or_else(|| "Encountered a forward reference to a recursive sub-expression that does not exist.".to_owned())?;
             builder.instructions[*pc] = Instruction::Call { group, target: builder.groups[group] };
@@ -1055,7 +1059,7 @@ impl ProgramBuilder<'_> {
                         actions.push(CompileAction::MarkedEnd { mark: -3, jump });
                         actions.push(CompileAction::Node(*child));
                     }
-                    Node::Backref(reference, casei) => { self.case(*casei, false); self.emit(Instruction::Backref(reference_index(reference))); }
+                    Node::Backref(reference, casei) => { self.case(*casei, false); self.emit(Instruction::Backref(reference_index(reference, self.name_ids))); }
                     Node::Call(reference) => {
                         self.emit(Instruction::Open { mark: 0, casei: self.casei });
                         let pc = self.emit(Instruction::Call { group: 0, target: usize::MAX });
@@ -1071,8 +1075,8 @@ impl ProgramBuilder<'_> {
                         match condition {
                             Condition::Assertion(assertion) => actions.push(CompileAction::Node(*assertion)),
                             Condition::Define => { self.emit(Instruction::Assert(9999)); }
-                            Condition::Capture(reference) => { self.emit(Instruction::Assert(reference_index(reference))); }
-                            Condition::Recursion(reference) => { self.emit(Instruction::Assert(reference.as_ref().map_or(0, |reference| reference_index(reference).wrapping_neg().wrapping_sub(1)))); }
+                            Condition::Capture(reference) => { self.emit(Instruction::Assert(reference_index(reference, self.name_ids))); }
+                            Condition::Recursion(reference) => { self.emit(Instruction::Assert(reference.as_ref().map_or(0, |reference| reference_index(reference, self.name_ids).wrapping_neg().wrapping_sub(1)))); }
                         }
                     }
                     Node::Anchor(anchor) => { self.emit(Instruction::Anchor(*anchor)); }
@@ -2007,16 +2011,11 @@ fn named_mask(name: &str) -> Option<u16> {
     })
 }
 
-fn capture_name_hash(name: &str) -> u32 {
-    let mut value = 0u64;
-    for unit in name.encode_utf16() {
-        value ^= u64::from(unit).wrapping_add(0x9e3779b9).wrapping_add(value.wrapping_shl(6)).wrapping_add(value >> 2);
+fn reference_index(reference: &Reference, name_ids: &BTreeMap<String, u32>) -> i32 {
+    match reference {
+        Reference::Number(index) => *index as i32,
+        Reference::Name(name) => name_ids.get(name).copied().unwrap_or(0x7fffffff) as i32,
     }
-    (value % 0x7fffffff) as u32 | 0x40000000
-}
-
-fn reference_index(reference: &Reference) -> i32 {
-    match reference { Reference::Number(index) => *index as i32, Reference::Name(name) => capture_name_hash(name) as i32 }
 }
 
 fn complexity_error() -> String {
@@ -2101,9 +2100,13 @@ mod native_traits {
         fn CFRelease(value: CfRef);
         fn CFLocaleCopyCurrent() -> CfRef;
         fn CFCharacterSetGetPredefined(index: CfCharacterSet) -> CfRef;
-        fn CFCharacterSetIsCharacterMember(set: CfRef, unit: u16) -> u8;
+        fn CFCharacterSetCreateBitmapRepresentation(allocator: CfRef, set: CfRef) -> CfRef;
+        fn CFDataGetLength(data: CfRef) -> isize;
+        fn CFDataGetBytePtr(data: CfRef) -> *const u8;
         fn CFStringCreateWithCharacters(allocator: CfRef, units: *const u16, length: isize) -> CfRef;
-        fn CFStringCreateMutableCopy(allocator: CfRef, maximum: isize, string: CfRef) -> CfRef;
+        fn CFStringCreateMutable(allocator: CfRef, maximum: isize) -> CfRef;
+        fn CFStringDelete(string: *mut c_void, range: CfRange);
+        fn CFStringAppendCharacters(string: *mut c_void, units: *const u16, length: isize);
         fn CFStringLowercase(string: *mut c_void, locale: CfRef);
         fn CFStringGetLength(string: CfRef) -> isize;
         fn CFStringGetCharacterAtIndex(string: CfRef, index: isize) -> u16;
@@ -2139,29 +2142,64 @@ mod native_traits {
             (CfCharacterSet::Whitespace, 64),
             (CfCharacterSet::Letter, 256),
         ];
-        let mut sets = Vec::new();
+        let mut bitmaps = Vec::with_capacity(categories.len());
         for (category, mask) in categories {
             let set = unsafe { CFCharacterSetGetPredefined(category) };
             if set.is_null() { return Err("The regex locale character class is unavailable".to_owned()); }
-            sets.push((set, mask));
+            let data = OwnedCf::new(unsafe { CFCharacterSetCreateBitmapRepresentation(std::ptr::null(), set) })?;
+            let length = unsafe { CFDataGetLength(data.0) };
+            let ptr = unsafe { CFDataGetBytePtr(data.0) };
+            let len = usize::try_from(length).unwrap_or(0).min(8192);
+            let slice = if len > 0 && !ptr.is_null() {
+                unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec()
+            } else {
+                Vec::new()
+            };
+            bitmaps.push((slice, mask));
         }
+        let mutable = OwnedCf::new(unsafe { CFStringCreateMutable(std::ptr::null(), 8) })?;
         let mut lower = Vec::with_capacity(65536);
-        let mut masks = Vec::with_capacity(65536);
+        let mut masks = vec![0u16; 65536];
+        for (bitmap, class) in &bitmaps {
+            for (byte_index, &byte) in bitmap.iter().enumerate() {
+                if byte == 0 { continue; }
+                let base = byte_index << 3;
+                for bit in 0..8 {
+                    if (byte & (1 << bit)) != 0 {
+                        masks[base + bit] |= *class;
+                    }
+                }
+            }
+        }
         for value in 0u32..=65535 {
             let unit = value as u16;
-            let mut mask = 0u16;
-            for &(set, class) in &sets {
-                if unsafe { CFCharacterSetIsCharacterMember(set, unit) } != 0 { mask |= class; }
+            if matches!(unit, 48..=57 | 65..=70 | 97..=102 | 0xff10..=0xff19 | 0xff21..=0xff26 | 0xff41..=0xff46) {
+                masks[value as usize] |= 128;
             }
-            if matches!(unit, 48..=57 | 65..=70 | 97..=102 | 0xff10..=0xff19 | 0xff21..=0xff26 | 0xff41..=0xff46) { mask |= 128; }
-            let translated = if (0xd800..=0xdfff).contains(&unit) { unit } else {
-                let string = OwnedCf::string(&[unit])?;
-                let mutable = OwnedCf::new(unsafe { CFStringCreateMutableCopy(std::ptr::null(), 0, string.0) })?;
-                unsafe { CFStringLowercase(mutable.0.cast_mut(), locale.0); }
-                if unsafe { CFStringGetLength(mutable.0) } == 1 { unsafe { CFStringGetCharacterAtIndex(mutable.0, 0) } } else { unit }
+            let translated = if unit < 128 {
+                if (65..=90).contains(&unit) { unit + 32 } else { unit }
+            } else if (0xd800..=0xdfff).contains(&unit) {
+                unit
+            } else if (masks[value as usize] & 1) != 0
+                || char::from_u32(value).is_some_and(|ch| ch.to_lowercase().next() != Some(ch))
+            {
+                let current_len = unsafe { CFStringGetLength(mutable.0) };
+                if current_len > 0 {
+                    unsafe { CFStringDelete(mutable.0.cast_mut(), CfRange { location: 0, length: current_len }); }
+                }
+                unsafe {
+                    CFStringAppendCharacters(mutable.0.cast_mut(), &unit, 1);
+                    CFStringLowercase(mutable.0.cast_mut(), locale.0);
+                }
+                if unsafe { CFStringGetLength(mutable.0) } == 1 {
+                    unsafe { CFStringGetCharacterAtIndex(mutable.0, 0) }
+                } else {
+                    unit
+                }
+            } else {
+                unit
             };
             lower.push(translated);
-            masks.push(mask);
         }
         Ok(UnitTraits { lower, masks })
     }

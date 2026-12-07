@@ -72,16 +72,47 @@ impl MatrixWindow {
         self.synchronize_recovery(cx);
     }
 
+    pub(super) fn sync_monitoring_activity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.is_window_active() {
+            if !self.monitoring.core.is_empty() || self.monitoring.automatic.options().mode != 0 {
+                self.ensure_monitoring_timer(window, cx);
+            }
+        } else if self.monitoring.core.is_empty() {
+            self.monitoring.task = None;
+            self.monitoring.running = false;
+        }
+    }
+
     fn ensure_monitoring_timer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.monitoring.running {
+            return;
+        }
+        if self.monitoring.core.is_empty() && !window.is_window_active() {
             return;
         }
         self.monitoring.running = true;
         let executor = cx.background_executor().clone();
         self.monitoring.task = Some(cx.spawn_in(window, async move |view, cx| {
+            let mut first = true;
             loop {
-                executor.timer(std::time::Duration::from_millis(250)).await;
-                let requests = match view.update_in(cx, |view, _window, _cx| {
+                if !first {
+                    let delay = match view.update_in(cx, |view, window, _cx| {
+                        if !view.monitoring.core.is_empty() {
+                            Some(std::time::Duration::from_millis(250))
+                        } else if view.monitoring.automatic.options().mode != 0 && window.is_window_active() {
+                            Some(std::time::Duration::from_secs(2))
+                        } else {
+                            view.monitoring.running = false;
+                            None
+                        }
+                    }) {
+                        Ok(Some(delay)) => delay,
+                        Ok(None) | Err(_) => break,
+                    };
+                    executor.timer(delay).await;
+                }
+                first = false;
+                let requests = match view.update_in(cx, |view, window, _cx| {
                     if view.file_busy
                         || view.close_dialog
                         || view.save_all_restore.is_some()
@@ -90,8 +121,14 @@ impl MatrixWindow {
                         return Some((Vec::new(),Vec::new()));
                     }
                     let requests = view.monitoring.core.requests(&mut view.workspace);
-                    let automatic = view.monitoring.automatic.requests(&view.workspace);
-                    if view.monitoring.core.is_empty() && view.monitoring.automatic.options().mode == 0 {
+                    let automatic = if window.is_window_active() {
+                        view.monitoring.automatic.requests(&view.workspace)
+                    } else {
+                        Vec::new()
+                    };
+                    if view.monitoring.core.is_empty()
+                        && (view.monitoring.automatic.options().mode == 0 || !window.is_window_active())
+                    {
                         view.monitoring.running = false;
                         return None;
                     }
@@ -143,7 +180,7 @@ impl MatrixWindow {
                                 match view.monitoring.automatic.apply(&mut view.workspace,result) {
                                     Ok(Some(change)) => view.preferences.files.auto_changes.push_back(change),
                                     Ok(None) => {},
-                                    Err(error) => view.notify_editor_error(format!("自动检测文件失败: {error}"),cx),
+                                    Err(error) => view.notify_editor_error(format!("Automatic file detection failed: {error}"),cx),
                                 }
                             }
                             view.advance_auto_detection(window,cx);

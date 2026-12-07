@@ -37,7 +37,7 @@ pub(super) fn initialize(settings: &Value, cx: &App) {
                     .unwrap_or_else(system_font_family)
             };
             let size = settings["DialogFont"]["size"].as_i64()
-                .filter(|size| SIZES.contains(size)).unwrap_or(8) as f32;
+                .filter(|size| SIZES.contains(size)).unwrap_or(9) as f32;
             DialogFont { family, size }
         });
     });
@@ -54,11 +54,11 @@ pub(super) fn line_height() -> Pixels { px(14.) }
 pub(super) fn control_height() -> Pixels { px(24.) }
 
 pub(super) fn scale() -> f32 {
-    FONT.with(|font| font.get().map_or(1., |font| font.size / 8.))
+    FONT.with(|font| font.get().map_or(9. / 8., |font| font.size / 8.))
 }
 
 pub(super) fn switcher_scale() -> f32 {
-    FONT.with(|font| font.get().map_or(1., |font| (font.size + 2.) / 10.))
+    FONT.with(|font| font.get().map_or(11. / 10., |font| (font.size + 2.) / 10.))
 }
 
 pub(super) fn px(value: f32) -> Pixels { gpui::px(value * scale()) }

@@ -389,6 +389,10 @@ impl AutoDetection {
         entry.1 = observation.clone();
         entry.2 = read_only;
         if observation != request.previous {
+            if observation.is_none()
+                && !buffer.disk_file.as_ref().is_some_and(DiskFile::is_placeholder) {
+                workspace.mark_deleted_file(request.id);
+            }
             return Ok(Some(if observation.is_none() { AutoChange::Deleted(request.id) } else { AutoChange::Modified(request.id) }));
         }
         if request.read_only != read_only {

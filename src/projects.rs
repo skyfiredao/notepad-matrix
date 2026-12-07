@@ -701,7 +701,15 @@ impl ProjectPanels {
     }
 
     pub fn snapshot(&self) -> io::Result<Value> {
-        let base = std::env::current_dir()?;
+        let base = std::env::current_dir()
+            .ok()
+            .filter(|path| path.is_absolute())
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_absolute())
+            })
+            .unwrap_or_else(|| PathBuf::from("/"));
         let base_text = base
             .to_str()
             .ok_or_else(|| invalid("Snapshot base must be UTF-8"))?;

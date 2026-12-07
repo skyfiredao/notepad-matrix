@@ -1,20 +1,18 @@
-use fancy_regex::{Regex, RegexBuilder};
-
 use super::IntelligenceError;
+use crate::byte_buffer::ByteBuffer;
+use crate::search_matcher::Matcher;
 use std::collections::BTreeMap;
 use std::ops::Range;
-use std::sync::{Mutex, OnceLock};
-
-const WORD: &str = "[\\p{L}\\p{Nl}\\p{Nd}_&&\\x{0000}-\\x{ffff}]";
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Clone)]
 pub(crate) enum Pattern {
-    Regex(Regex),
+    Regex(Arc<Matcher>),
     JavaClass,
     JavaMethod,
     CDeclarator,
     NimRoutine,
-    PascalRoutine(Regex),
+    PascalRoutine(Arc<Matcher>),
 }
 
 impl Pattern {
@@ -43,7 +41,7 @@ impl Pattern {
         let profiles = PROFILES
             .get_or_init(|| {
                 let value: serde_json::Value =
-                    serde_json::from_str(include_str!("../../assets/intelligence/parsers.json"))
+                    serde_json::from_str(super::bundled_parsers_text()?)
                         .map_err(|e| IntelligenceError(e.to_string()))?;
                 let class = &value["java"]["definition"]["children"][0];
                 let method = &class["children"][1];
@@ -116,12 +114,9 @@ impl Pattern {
                 let boundary = source.find(marker).ok_or_else(|| {
                     IntelligenceError("unrecognized Pascal recursive profile".into())
                 })?;
-                let header = compatibility(&source[..boundary])?;
-                return RegexBuilder::new(&format!("(?imsR){header}"))
-                    .backtrack_limit(10_000_000)
-                    .build()
-                    .map(Self::PascalRoutine)
-                    .map_err(|error| IntelligenceError(error.to_string()));
+                return Matcher::new(&source[..boundary], false, true)
+                    .map(|matcher| Self::PascalRoutine(Arc::new(matcher)))
+                    .map_err(IntelligenceError);
             }
             _ => {}
         }
@@ -135,11 +130,8 @@ impl Pattern {
         if subroutine && !profiles.contains_key(source) {
             return Err(IntelligenceError("unverified function-list subroutine pattern; no bounded-recursion fallback is permitted".into()));
         }
-        let translated = compatibility(source)?;
-        RegexBuilder::new(&format!("(?imsR){translated}"))
-            .backtrack_limit(10_000_000)
-            .build()
-            .map(Self::Regex)
+        Matcher::new(source, false, true)
+            .map(|matcher| Self::Regex(Arc::new(matcher)))
             .map_err(|error| {
                 IntelligenceError(format!(
                     "unsupported/invalid function-list pattern {source:?}: {error}"
@@ -152,46 +144,68 @@ impl Pattern {
         text: &str,
         start: usize,
     ) -> Result<Option<Range<usize>>, IntelligenceError> {
+        let bytes = ByteBuffer::from_bytes(text.as_bytes());
+        self.find_in_buffer(&bytes, text, start)
+    }
+
+    pub(crate) fn find_in_buffer(
+        &self,
+        bytes: &ByteBuffer,
+        text: &str,
+        start: usize,
+    ) -> Result<Option<Range<usize>>, IntelligenceError> {
         match self {
-            Self::Regex(regex) => {
-                let mut cursor = start;
-                loop {
-                    let found = regex.find_from_pos(text, cursor).map_err(|error| {
-                        IntelligenceError(format!("function-list match failed: {error}"))
-                    })?;
-                    let Some(found) = found else {
-                        return Ok(None);
-                    };
-                    if found.start() != found.end() {
-                        return Ok(Some(found.start()..found.end()));
-                    }
-                    let Some(ch) = text[found.end()..].chars().next() else {
-                        return Ok(None);
-                    };
-                    cursor = found.end() + ch.len_utf8();
-                }
-            }
-            Self::JavaClass => java_find(text, start, true),
-            Self::JavaMethod => java_find(text, start, false),
+            Self::Regex(matcher) => matcher_find_non_empty(matcher, bytes, text, start),
+            Self::JavaClass => java_find(bytes, text, start, true),
+            Self::JavaMethod => java_find(bytes, text, start, false),
             Self::CDeclarator => super::declarators::c_find(text, start),
             Self::NimRoutine => super::declarators::nim_find(text, start),
-            Self::PascalRoutine(header) => pascal_find(header, text, start),
+            Self::PascalRoutine(header) => pascal_find(header, bytes, text, start),
         }
     }
 }
 
+fn matcher_find_once(
+    matcher: &Matcher,
+    bytes: &ByteBuffer,
+    start: usize,
+) -> Result<Option<Range<usize>>, IntelligenceError> {
+    let captures = matcher
+        .captures_in_bytes(bytes, start, bytes.len())
+        .map_err(|error| IntelligenceError(format!("function-list match failed: {error}")))?;
+    Ok(captures.and_then(|captures| captures.get(0).map(|found| found.start()..found.end())))
+}
+
+fn matcher_find_non_empty(
+    matcher: &Matcher,
+    bytes: &ByteBuffer,
+    text: &str,
+    start: usize,
+) -> Result<Option<Range<usize>>, IntelligenceError> {
+    let mut cursor = start;
+    loop {
+        let Some(found) = matcher_find_once(matcher, bytes, cursor)? else {
+            return Ok(None);
+        };
+        if found.start != found.end {
+            return Ok(Some(found));
+        }
+        let Some(ch) = text[found.end..].chars().next() else {
+            return Ok(None);
+        };
+        cursor = found.end + ch.len_utf8();
+    }
+}
+
 fn pascal_find(
-    header: &Regex,
+    header: &Matcher,
+    bytes: &ByteBuffer,
     text: &str,
     start: usize,
 ) -> Result<Option<Range<usize>>, IntelligenceError> {
     let comments = Pattern::compile(r"(?s:\{.*?\})|(?s:\(\*.*?\*\))|(?m-s://.*$)")?;
     let mut at = start;
-    while let Some(found) = header
-        .find_from_pos(text, at)
-        .map_err(|error| IntelligenceError(error.to_string()))?
-    {
-        let candidate = found.start()..found.end();
+    while let Some(candidate) = matcher_find_once(header, bytes, at)? {
         let mut tail = candidate.end;
         loop {
             let next = text[tail..]
@@ -200,7 +214,7 @@ fn pascal_find(
                 .map_or(text.len(), |(offset, _)| tail + offset);
             tail = next;
             if let Some(comment) = comments
-                .find(text, tail)?
+                .find_in_buffer(bytes, text, tail)?
                 .filter(|comment| comment.start == tail)
             {
                 tail = comment.end;
@@ -227,23 +241,20 @@ fn pascal_find(
             } else {
                 cursor
             };
-            let Some(next) = header
-                .find_from_pos(text, seek)
-                .map_err(|error| IntelligenceError(error.to_string()))?
-            else {
+            let Some(next) = matcher_find_once(header, bytes, seek)? else {
                 break false;
             };
-            if next.start() > cursor || next.end() <= cursor {
+            if next.start > cursor || next.end <= cursor {
                 break false;
             }
-            cursor = next.end();
+            cursor = next.end;
             loop {
                 cursor = text[cursor..]
                     .char_indices()
                     .find(|(_, ch)| !ch.is_whitespace())
                     .map_or(text.len(), |(offset, _)| cursor + offset);
                 if let Some(comment) = comments
-                    .find(text, cursor)?
+                    .find_in_buffer(bytes, text, cursor)?
                     .filter(|comment| comment.start == cursor)
                 {
                     cursor = comment.end;
@@ -265,26 +276,40 @@ fn pascal_find(
     Ok(None)
 }
 
+fn java_candidate_matcher(class: bool) -> Result<&'static Matcher, IntelligenceError> {
+    static CLASS: OnceLock<Result<Matcher, IntelligenceError>> = OnceLock::new();
+    static METHOD: OnceLock<Result<Matcher, IntelligenceError>> = OnceLock::new();
+    let cell = if class { &CLASS } else { &METHOD };
+    cell.get_or_init(|| {
+        Matcher::new(
+            if class {
+                r"(?m)^[\t ]*(?:(?:abstract|final|native|private|protected|public|static|strictfp|synchronized|transient|volatile|@[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s+)*(?:class|enum|@?interface)\s+[A-Za-z_]\w*"
+            } else {
+                r"(?m)^[\t ]*(?:(?:abstract|final|native|private|protected|public|static|strictfp|synchronized|transient|volatile|@[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s+)*"
+            },
+            true,
+            false,
+        )
+        .map_err(IntelligenceError)
+    })
+    .as_ref()
+    .map_err(Clone::clone)
+}
+
 fn java_find(
+    bytes: &ByteBuffer,
     text: &str,
     start: usize,
     class: bool,
 ) -> Result<Option<Range<usize>>, IntelligenceError> {
-    let candidate = Regex::new(if class {
-        r"(?m)^[\t ]*(?:(?:abstract|final|native|private|protected|public|static|strictfp|synchronized|transient|volatile|@[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s+)*(?:class|enum|@?interface)\s+[A-Za-z_]\w*"
-    } else {
-        r"(?m)^[\t ]*(?:(?:abstract|final|native|private|protected|public|static|strictfp|synchronized|transient|volatile|@[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s+)*"
-    }).map_err(|error| IntelligenceError(error.to_string()))?;
+    let candidate = java_candidate_matcher(class)?;
     let mut at = start;
     while at <= text.len() {
-        let Some(found) = candidate
-            .find_from_pos(text, at)
-            .map_err(|error| IntelligenceError(error.to_string()))?
-        else {
+        let Some(found) = matcher_find_once(candidate, bytes, at)? else {
             return Ok(None);
         };
-        let begin = found.start();
-        let mut cursor = found.end();
+        let begin = found.start;
+        let mut cursor = found.end;
         let valid = if class {
             let mut depth = 0;
             let mut valid = false;
@@ -298,12 +323,12 @@ fn java_find(
                         depth -= 1;
                     }
                     '{' if depth == 0 => {
-                        let name_start = text[..found.end()]
+                        let name_start = text[..found.end]
                             .char_indices()
                             .rev()
                             .take_while(|(_, ch)| ch.is_alphanumeric() || *ch == '_')
                             .last()
-                            .map_or(found.end(), |(at, _)| at);
+                            .map_or(found.end, |(at, _)| at);
                         valid = java_class_types(&text[name_start..cursor + offset]);
                         cursor += offset + 1;
                         break;
@@ -572,155 +597,4 @@ fn java_class_types(text: &str) -> bool {
         }
     }
     at == tokens.len()
-}
-
-fn compatibility(source: &str) -> Result<String, IntelligenceError> {
-    let source = condition_compatibility(source)?;
-    let mut translated = String::new();
-    let mut chars = source.chars().peekable();
-    let mut in_class = false;
-    let mut class_start = false;
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            class_start = false;
-            let escape = chars
-                .next()
-                .ok_or_else(|| IntelligenceError("trailing pattern escape".into()))?;
-            if escape == 'w' {
-                translated.push_str(WORD);
-            } else if escape == 'W' {
-                translated.push_str(&format!("[^{WORD}]"));
-            } else if escape == 'd' {
-                translated.push_str("[\\p{Nd}&&\\x{0000}-\\x{ffff}]");
-            } else if escape == 'D' {
-                translated.push_str("[^[\\p{Nd}&&\\x{0000}-\\x{ffff}]]");
-            } else if (escape == 'b' || escape == 'B') && !in_class {
-                if escape == 'b' {
-                    translated
-                        .push_str(&format!("(?:(?<={WORD})(?!{WORD})|(?<!{WORD})(?={WORD}))"));
-                } else {
-                    translated
-                        .push_str(&format!("(?:(?<={WORD})(?={WORD})|(?<!{WORD})(?!{WORD}))"));
-                }
-            } else if escape == 'h' {
-                if !in_class {
-                    translated.push('[');
-                }
-                translated.push_str(
-                    "\\t\\x20\\x{a0}\\x{1680}\\x{2000}-\\x{200a}\\x{202f}\\x{205f}\\x{3000}",
-                );
-                if !in_class {
-                    translated.push(']');
-                }
-            } else {
-                translated.push('\\');
-                translated.push(escape);
-            }
-        } else if in_class {
-            if ch == '[' && chars.peek() == Some(&':') {
-                let mut posix = String::new();
-                for next in chars.by_ref() {
-                    posix.push(next);
-                    if next == ']' {
-                        break;
-                    }
-                }
-                match posix.as_str() {
-                    ":alpha:]" => translated.push_str("[\\p{L}\\p{Nl}&&\\x{0000}-\\x{ffff}]"),
-                    ":alnum:]" => {
-                        translated.push_str("[\\p{L}\\p{Nl}\\p{Nd}&&\\x{0000}-\\x{ffff}]")
-                    }
-                    _ => {
-                        return Err(IntelligenceError(format!(
-                            "unverified POSIX class: [{posix}"
-                        )));
-                    }
-                }
-            } else if ch == '[' {
-                translated.push_str("\\[");
-            } else if ch == ']' && !class_start {
-                in_class = false;
-                translated.push(ch);
-            } else {
-                translated.push(ch);
-            }
-            if ch != '^' {
-                class_start = false;
-            }
-        } else if ch == '(' && chars.peek() == Some(&'?') {
-            chars.next();
-            if chars.peek() == Some(&'R') {
-                chars.next();
-                if chars.next() != Some(')') {
-                    return Err(IntelligenceError("unknown recursive call syntax".into()));
-                }
-                translated.push_str("\\g<0>");
-            } else if chars.peek() == Some(&'&') || chars.peek().is_some_and(|c| c.is_ascii_digit())
-            {
-                if chars.peek() == Some(&'&') {
-                    chars.next();
-                }
-                let mut name = String::new();
-                for next in chars.by_ref() {
-                    if next == ')' {
-                        break;
-                    }
-                    name.push(next);
-                }
-                if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
-                    return Err(IntelligenceError("invalid named subroutine".into()));
-                }
-                translated.push_str(&format!("\\g<{name}>"));
-            } else {
-                translated.push_str("(?");
-            }
-        } else {
-            if ch == '[' {
-                in_class = true;
-                class_start = true;
-            }
-            translated.push(ch);
-        }
-    }
-    Ok(translated)
-}
-
-fn condition_compatibility(source: &str) -> Result<String, IntelligenceError> {
-    let mut result = String::new();
-    let mut cursor = 0;
-    while let Some(offset) = source[cursor..].find("(?(?") {
-        let start = cursor + offset;
-        result.push_str(&source[cursor..start]);
-        let mut depth = 1;
-        let mut escaped = false;
-        let mut class = false;
-        let mut end = None;
-        for (index, ch) in source[start + 3..].char_indices() {
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            match ch {
-                '\\' => escaped = true,
-                '[' => class = true,
-                ']' => class = false,
-                '(' if !class => depth += 1,
-                ')' if !class => {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = Some(start + 3 + index + 1);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let end = end.ok_or_else(|| IntelligenceError("unclosed assertion conditional".into()))?;
-        result.push_str("(?(");
-        result.push_str(&source[start + 2..end]);
-        result.push(')');
-        cursor = end;
-    }
-    result.push_str(&source[cursor..]);
-    Ok(result)
 }

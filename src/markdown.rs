@@ -225,7 +225,12 @@ fn tag_kind(tag: Tag<'_>) -> Kind {
 }
 
 pub fn parse(source: &str) -> Node {
-    parse_with_cancel(source, || false).expect("uncancelled Markdown parse")
+    parse_with_cancel(source, || false).unwrap_or_else(|| Node {
+        kind: Kind::Document,
+        children: Vec::new(),
+        source: 0..source.len(),
+        fingerprint: 0,
+    })
 }
 
 pub fn parse_with_cancel(source: &str, mut cancelled: impl FnMut() -> bool) -> Option<Node> {
@@ -257,18 +262,20 @@ pub fn parse_with_cancel(source: &str, mut cancelled: impl FnMut() -> bool) -> O
                 continue;
             }
             Event::End(_) => {
-                let mut node = stack.pop().expect("balanced Markdown end event");
-                node.source.end = node.source.end.max(range.end);
-                if stack.len() == 1 {
-                    let mut hash = std::collections::hash_map::DefaultHasher::new();
-                    source[node.source.clone()].hash(&mut hash);
-                    node.fingerprint = hash.finish();
+                if stack.len() <= 1 {
+                    continue;
                 }
-                stack
-                    .last_mut()
-                    .expect("Markdown parent")
-                    .children
-                    .push(node);
+                if let Some(mut node) = stack.pop() {
+                    node.source.end = node.source.end.max(range.end);
+                    if stack.len() == 1 {
+                        let mut hash = std::collections::hash_map::DefaultHasher::new();
+                        source[node.source.clone()].hash(&mut hash);
+                        node.fingerprint = hash.finish();
+                    }
+                    if let Some(parent) = stack.last_mut() {
+                        parent.children.push(node);
+                    }
+                }
                 continue;
             }
             Event::Text(text) => Kind::Text(text.into_string()),
@@ -284,18 +291,16 @@ pub fn parse_with_cancel(source: &str, mut cancelled: impl FnMut() -> bool) -> O
         };
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         source[range.clone()].hash(&mut hash);
-        stack
-            .last_mut()
-            .expect("Markdown root")
-            .children
-            .push(Node {
+        if let Some(parent) = stack.last_mut() {
+            parent.children.push(Node {
                 kind,
                 children: Vec::new(),
                 source: range,
                 fingerprint: hash.finish(),
             });
+        }
     }
-    Some(stack.pop().expect("Markdown document"))
+    stack.into_iter().next()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

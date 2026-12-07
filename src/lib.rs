@@ -67,5 +67,6 @@ pub mod localization;
 pub mod lexers;
 pub mod links;
 pub mod udl;
+pub(crate) mod udl_association;
 pub mod udl_controls;
 pub mod udl_registry;

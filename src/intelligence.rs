@@ -252,9 +252,25 @@ pub struct IntelligenceCatalog {
     associations: BTreeMap<String, String>,
 }
 
+pub(crate) fn bundled_parsers_text() -> Result<&'static str, IntelligenceError> {
+    static PARSERS: OnceLock<Result<String, IntelligenceError>> = OnceLock::new();
+    PARSERS
+        .get_or_init(|| {
+            let mut text = String::new();
+            std::io::Read::read_to_string(
+                &mut flate2::bufread::DeflateDecoder::new(BUNDLED_PARSERS),
+                &mut text,
+            )
+            .map_err(|error| IntelligenceError(error.to_string()))?;
+            Ok(text)
+        })
+        .as_deref()
+        .map_err(Clone::clone)
+}
+
 #[derive(Debug)]
 struct ApiEntry {
-    payload: Option<&'static str>,
+    payload: Option<&'static [u8]>,
     definition: OnceLock<Result<ApiDefinition, IntelligenceError>>,
 }
 
@@ -266,9 +282,10 @@ impl ApiEntry {
                     .payload
                     .ok_or_else(|| IntelligenceError(format!("missing API payload: {key}")))?;
                 let node = {
-                    let value: Value = serde_json::from_str(payload).map_err(|error| {
-                        IntelligenceError(format!("API {key}: {error}"))
-                    })?;
+                    let value: Value = serde_json::from_reader(
+                        flate2::bufread::DeflateDecoder::new(payload),
+                    )
+                    .map_err(|error| IntelligenceError(format!("API {key}: {error}")))?;
                     DefinitionNode::from_json(&value)?
                 };
                 ApiDefinition::from_node(key, node)
@@ -280,7 +297,7 @@ impl ApiEntry {
 
 impl IntelligenceCatalog {
     pub fn bundled() -> Result<Self, IntelligenceError> {
-        let mut catalog = Self::from_json("{}", BUNDLED_PARSERS)?;
+        let mut catalog = Self::from_json("{}", bundled_parsers_text()?)?;
         catalog.apis = BUNDLED_APIS
             .iter()
             .map(|&(key, payload)| {
@@ -293,8 +310,9 @@ impl IntelligenceCatalog {
                 )
             })
             .collect();
-        let value: Value = serde_json::from_str(BUNDLED_ASSOCIATIONS)
-            .map_err(|error| IntelligenceError(error.to_string()))?;
+        let value: Value =
+            serde_json::from_reader(flate2::bufread::DeflateDecoder::new(BUNDLED_ASSOCIATIONS))
+                .map_err(|error| IntelligenceError(error.to_string()))?;
         let node = DefinitionNode::from_json(&value)?;
         if node.tag != "associationMap" {
             return Err(IntelligenceError("invalid parser association map".into()));

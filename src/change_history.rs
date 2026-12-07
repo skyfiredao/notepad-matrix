@@ -41,19 +41,25 @@ impl<T> Gap<T> {
     }
     fn move_to(&mut self, index: usize) {
         while self.left.len() > index {
-            self.right.push(self.left.pop().expect("source gap left"));
+            let Some(value) = self.left.pop() else {
+                break;
+            };
+            self.right.push(value);
         }
         while self.left.len() < index {
-            self.left.push(self.right.pop().expect("source gap right"));
+            let Some(value) = self.right.pop() else {
+                break;
+            };
+            self.left.push(value);
         }
     }
     fn insert(&mut self, index: usize, value: T) {
         self.move_to(index);
         self.left.push(value);
     }
-    fn remove(&mut self, index: usize) -> T {
+    fn remove(&mut self, index: usize) -> Option<T> {
         self.move_to(index);
-        self.right.pop().expect("source gap removal")
+        self.right.pop()
     }
     fn set(&mut self, index: usize, value: T) -> T {
         std::mem::replace(self.at_mut(index), value)
@@ -469,28 +475,27 @@ impl Log {
     }
 
     fn push_deletion(&mut self, position: usize, value: EditionCount) {
-        if self.deletions.get(&position).is_none() {
-            self.deletions.insert(position, Vec::new());
-        }
-        let values = self
-            .deletions
-            .get_mut(&position)
-            .expect("source deletion position");
-        if let Some(last) = values.last_mut()
-            && last.edition == value.edition
-        {
-            last.count += value.count;
+        if let Some(values) = self.deletions.get_mut(&position) {
+            if let Some(last) = values.last_mut()
+                && last.edition == value.edition
+            {
+                last.count += value.count;
+            } else {
+                values.push(value);
+            }
         } else {
-            values.push(value);
+            self.deletions.insert(position, vec![value]);
         }
     }
 
     fn pop_deletion(&mut self, position: usize) {
-        let values = self
-            .deletions
-            .get_mut(&position)
-            .expect("source deletion edition");
-        let last = values.last_mut().expect("source deletion count");
+        let Some(values) = self.deletions.get_mut(&position) else {
+            return;
+        };
+        let Some(last) = values.last_mut() else {
+            self.deletions.remove(&position);
+            return;
+        };
         if last.count == 1 {
             values.pop();
         } else {
@@ -549,19 +554,15 @@ impl Log {
     }
 
     fn restore_deletion(&mut self, position: usize, length: usize) {
-        let values = self
-            .deletions
-            .remove(&(position + length))
-            .expect("source deleted text history");
+        let Some(values) = self.deletions.remove(&(position + length)) else {
+            return;
+        };
         self.deletions.insert(position, values);
         self.pop_deletion(position);
-        for span in self
-            .steps
-            .pop()
-            .expect("source deletion step")
-            .into_iter()
-            .rev()
-        {
+        let Some(spans) = self.steps.pop() else {
+            return;
+        };
+        for span in spans.into_iter().rev() {
             match span {
                 Span::Insertion(run) => self.insertions.fill(run.start..run.end, run.edition),
                 Span::Deletion {
@@ -571,13 +572,11 @@ impl Log {
                     for _ in 0..value.count {
                         self.pop_deletion(position);
                     }
-                    if self.deletions.get(&at).is_none() {
-                        self.deletions.insert(at, Vec::new());
+                    if let Some(values) = self.deletions.get_mut(&at) {
+                        values.insert(0, value);
+                    } else {
+                        self.deletions.insert(at, vec![value]);
                     }
-                    self.deletions
-                        .get_mut(&at)
-                        .expect("source front deletion")
-                        .insert(0, value);
                 }
             }
         }

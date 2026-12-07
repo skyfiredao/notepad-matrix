@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use objc2::{class, msg_send};
 use objc2::runtime::{AnyObject, Bool};
-use objc2::rc::{Allocated, Retained};
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use objc2::rc::Retained;
+use objc2_foundation::NSString;
 
 pub(super) const TITLE: &str = "语言样式配置器";
 
@@ -57,15 +57,12 @@ struct BoundField {
 }
 
 struct NativeKeywordField {
-    scroll: Retained<AnyObject>,
-    text: Retained<AnyObject>,
+    view: native_text_view::NativeTextView,
     read_only: bool,
 }
 
 fn native_rgb(value: u32) -> Retained<AnyObject> {
-    unsafe {
-        msg_send![class!(NSColor), colorWithSRGBRed: f64::from((value >> 16) & 255) / 255., green: f64::from((value >> 8) & 255) / 255., blue: f64::from(value & 255) / 255., alpha: 1f64]
-    }
+    native_text_view::native_rgb(value)
 }
 
 pub(super) fn color_panel_rgb() -> Option<u32> {
@@ -90,115 +87,69 @@ impl MatrixWindow {
 
 impl NativeKeywordField {
     fn new(value: &str, read_only: bool, palette: RenderPalette) -> io::Result<Self> {
-        unsafe {
-            let frame = NSRect::new(NSPoint::new(0., 0.), NSSize::new(f64::from(f32::from(horizontal_px(238.))), dialog_font::native_length(91.)));
-            let scroll: Allocated<AnyObject> = msg_send![class!(NSScrollView), alloc];
-            let scroll: Option<Retained<AnyObject>> = msg_send![scroll, initWithFrame: frame];
-            let scroll = scroll.ok_or_else(|| io::Error::other("无法创建关键字滚动区域"))?;
-            let text: Allocated<AnyObject> = msg_send![class!(NSTextView), alloc];
-            let text: Option<Retained<AnyObject>> = msg_send![text, initWithFrame: frame];
-            let text = text.ok_or_else(|| io::Error::other("无法创建关键字文本区域"))?;
-            let _: () = msg_send![&*text, setRichText: false];
-            let _: () = msg_send![&*text, setEditable: !read_only];
-            let _: () = msg_send![&*text, setSelectable: true];
-            let _: () = msg_send![&*text, setAllowsUndo: true];
-            let _: () = msg_send![&*text, setAutomaticQuoteSubstitutionEnabled: false];
-            let _: () = msg_send![&*text, setAutomaticDashSubstitutionEnabled: false];
-            let _: () = msg_send![&*text, setAutomaticSpellingCorrectionEnabled: false];
-            let _: () = msg_send![&*text, setHorizontallyResizable: false];
-            let _: () = msg_send![&*text, setVerticallyResizable: true];
-            let _: () = msg_send![&*text, setMinSize: NSSize::new(0., dialog_font::native_length(91.))];
-            let _: () = msg_send![&*text, setMaxSize: NSSize::new(f64::from(f32::from(horizontal_px(238.))), f64::MAX)];
-            let _: () = msg_send![&*text, setTextContainerInset: NSSize::new(f64::from(f32::from(horizontal_px(3.))), dialog_font::native_length(2.))];
-            let container: *mut AnyObject = msg_send![&*text, textContainer];
-            let _: () = msg_send![container, setWidthTracksTextView: true];
-            let _: () = msg_send![container, setContainerSize: NSSize::new(f64::from(f32::from(horizontal_px(238.))), f64::MAX)];
-            let font = dialog_font::native_font();
-            let _: () = msg_send![&*text, setFont: &*font];
-            let _: () = msg_send![&*text, setString: &*NSString::from_str(value)];
-            let _: () = msg_send![&*scroll, setBorderType: 0usize];
-            let _: () = msg_send![&*scroll, setHasVerticalScroller: true];
-            let _: () = msg_send![&*scroll, setHasHorizontalScroller: false];
-            let _: () = msg_send![&*scroll, setScrollerStyle: 1isize];
-            let _: () = msg_send![&*scroll, setAutohidesScrollers: false];
-            let _: () = msg_send![&*scroll, setDocumentView: &*text];
-            let field = Self { scroll, text, read_only };
-            field.sync_palette(palette);
-            Ok(field)
-        }
+        let view = native_text_view::NativeTextView::new(
+            native_text_view::NativeTextViewOptions {
+                width: f64::from(f32::from(horizontal_px(238.))),
+                height: dialog_font::native_length(91.),
+                inset_x: f64::from(f32::from(horizontal_px(3.))),
+                inset_y: dialog_font::native_length(2.),
+                editable: !read_only,
+                selectable: true,
+                scroller_style: Some(1),
+                accessibility_label: None,
+            },
+            value,
+        )?;
+        let field = Self { view, read_only };
+        field.sync_palette(palette);
+        Ok(field)
     }
 
     fn sync_palette(&self, palette: RenderPalette) {
-        let foreground = native_rgb(palette.text);
-        let background = native_rgb(if self.read_only { if palette.dark { palette.background } else { 0xf0f0f0 } } else { palette.softer_background });
-        let selection_background = native_rgb(if palette.dark { palette.hot_background } else { 0x0078d7 });
-        let selection_text = native_rgb(if palette.dark { palette.text } else { 0xffffff });
-        unsafe {
-            let _: () = msg_send![&*self.text, setTextColor: &*foreground];
-            let _: () = msg_send![&*self.text, setAlignment: if crate::localization::current_preference_rtl() { 1usize } else { 0usize }];
-            let _: () = msg_send![&*self.text, setInsertionPointColor: &*foreground];
-            let _: () = msg_send![&*self.text, setBackgroundColor: &*background];
-            let _: () = msg_send![&*self.text, setDrawsBackground: true];
-            let _: () = msg_send![&*self.scroll, setBackgroundColor: &*background];
-            let _: () = msg_send![&*self.scroll, setDrawsBackground: true];
-            let clip: *mut AnyObject = msg_send![&*self.scroll, contentView];
-            let _: () = msg_send![clip, setBackgroundColor: &*background];
-            let _: () = msg_send![clip, setDrawsBackground: true];
-            let attributes: Retained<AnyObject> = msg_send![class!(NSMutableDictionary), new];
-            let _: () = msg_send![&*attributes, setObject: &*selection_background, forKey: &*NSString::from_str("NSBackgroundColor")];
-            let _: () = msg_send![&*attributes, setObject: &*selection_text, forKey: &*NSString::from_str("NSColor")];
-            let _: () = msg_send![&*self.text, setSelectedTextAttributes: &*attributes];
-            let background_rgb = if self.read_only { if palette.dark { palette.background } else { 0xf0f0f0 } } else { palette.softer_background };
-            let brightness = ((background_rgb >> 16) & 255) * 299 + ((background_rgb >> 8) & 255) * 587 + (background_rgb & 255) * 114;
-            let knob = if brightness < 128000 { 2isize } else { 1isize };
-            let _: () = msg_send![&*self.scroll, setScrollerKnobStyle: knob];
-        }
+        let background = if self.read_only {
+            if palette.dark { palette.background } else { 0xf0f0f0 }
+        } else {
+            palette.softer_background
+        };
+        let selection_background = if palette.dark { palette.hot_background } else { 0x0078d7 };
+        let selection_text = if palette.dark { palette.text } else { 0xffffff };
+        let brightness = ((background >> 16) & 255) * 299
+            + ((background >> 8) & 255) * 587
+            + (background & 255) * 114;
+        let knob = if brightness < 128000 { 2isize } else { 1isize };
+        self.view.sync_style(native_text_view::NativeTextViewStyle {
+            foreground: palette.text,
+            background,
+            selection: Some((selection_background, selection_text)),
+            appearance_dark: None,
+            scroller_knob: Some(knob),
+            sync_clip_background: true,
+            rtl: crate::localization::current_preference_rtl(),
+        });
     }
 
     fn value(&self) -> Option<String> {
-        unsafe {
-            let marked: Bool = msg_send![&*self.text, hasMarkedText];
-            if marked.as_bool() { return None; }
-            let string: *const NSString = msg_send![&*self.text, string];
-            string.as_ref().map(ToString::to_string)
-        }
+        self.view.value()
     }
 
     fn focused(&self) -> bool {
-        unsafe {
-            let window: *mut AnyObject = msg_send![&*self.text, window];
-            if window.is_null() { return false; }
-            let responder: *mut AnyObject = msg_send![window, firstResponder];
-            responder == (&*self.text as *const AnyObject).cast_mut()
-        }
+        self.view.focused()
     }
 
     fn element(&self, palette: RenderPalette, hidden: bool) -> AnyElement {
         self.sync_palette(palette);
-        let scroll = self.scroll.clone();
-        let canvas = gpui::canvas(|_, _, _| (), move |bounds, _, window, _| {
-            if let Ok(handle) = HasWindowHandle::window_handle(window) && let RawWindowHandle::AppKit(handle) = handle.as_raw() {
-                let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
-                let top = f64::from(f32::from(bounds.top()));
-                let height = f64::from(f32::from(bounds.size.height));
-                let y = if view.isFlipped() { top } else { view.bounds().size.height - top - height };
-                let frame = NSRect::new(NSPoint::new(f64::from(f32::from(bounds.left())), y), NSSize::new(f64::from(f32::from(bounds.size.width)), height));
-                unsafe {
-                    let _: () = msg_send![&*scroll, setFrame: frame];
-                    let _: () = msg_send![&*scroll, setHidden: hidden];
-                    let parent: *mut AnyObject = msg_send![&*scroll, superview];
-                    if parent != (view as *const NSView).cast_mut().cast::<AnyObject>() { let _: () = msg_send![view, addSubview: &*scroll]; }
-                }
-            }
-        }).size_full();
-        div().size_full().border_1().border_color(rgb(if self.focused() { palette.hot_edge } else { palette.edge }))
-            .bg(rgb(if self.read_only { if palette.dark { palette.background } else { 0xf0f0f0 } } else { palette.softer_background }))
-            .child(canvas).into_any_element()
+        div()
+            .size_full()
+            .border_1()
+            .border_color(rgb(if self.focused() { palette.hot_edge } else { palette.edge }))
+            .bg(rgb(if self.read_only {
+                if palette.dark { palette.background } else { 0xf0f0f0 }
+            } else {
+                palette.softer_background
+            }))
+            .child(self.view.canvas_element(Some(hidden)))
+            .into_any_element()
     }
-}
-
-impl Drop for NativeKeywordField {
-    fn drop(&mut self) { unsafe { let _: () = msg_send![&*self.scroll, removeFromSuperview]; } }
 }
 
 struct NativeKeywords {
@@ -516,15 +467,27 @@ impl MatrixWindow {
             self.style_config.prompting = true;
             self.style_config.prompt_task = Some(cx.spawn_in(window, async move |view, cx| {
                 match response.await {
-                    Ok(answer) => { let _ = view.update_in(cx, |view, window, cx| {
-                        view.style_config.prompting = false;
-                        if answer == 0 {
-                            let result = view.settings_store.as_ref().ok_or_else(|| io::Error::other("配置目录不可用")).and_then(|store| view.style_config.config.save_theme(store, view.dark));
-                            if let Err(error) = result { view.style_config.error = Some(error.to_string()); cx.notify(); return; }
+                    Ok(answer) => {
+                        if let Err(error) = view.update_in(cx, |view, window, cx| {
+                            view.style_config.prompting = false;
+                            if answer == 0 {
+                                let result = view.settings_store.as_ref().ok_or_else(|| io::Error::other("Configuration directory is unavailable")).and_then(|store| view.style_config.config.save_theme(store, view.dark));
+                                if let Err(error) = result { view.style_config.error = Some(error.to_string()); cx.notify(); return; }
+                            }
+                            view.apply_style_theme(index, window, cx);
+                        }) {
+                            eprintln!("Style theme switch prompt lost window: {error}");
                         }
-                        view.apply_style_theme(index, window, cx);
-                    }); },
-                    Err(error) => { let _ = view.update_in(cx, |view, _, cx| { view.style_config.prompting = false; view.style_config.error = Some(error.to_string()); cx.notify(); }); },
+                    }
+                    Err(error) => {
+                        if let Err(update_error) = view.update_in(cx, |view, _, cx| {
+                            view.style_config.prompting = false;
+                            view.style_config.error = Some(error.to_string());
+                            cx.notify();
+                        }) {
+                            eprintln!("Style theme switch error lost window: {update_error}");
+                        }
+                    }
                 }
             }));
         } else { self.apply_style_theme(index, window, cx); }
@@ -559,21 +522,41 @@ impl MatrixWindow {
         self.style_config.prompt_task = Some(cx.spawn_in(window, async move |view, cx| {
             let paths = match prompt.await {
                 Ok(Ok(paths)) => paths,
-                Ok(Err(error)) => { let _ = view.update_in(cx, |view, _, cx| { view.style_config.prompting = false; view.style_config.error = Some(error.to_string()); cx.notify(); }); return; },
-                Err(error) => { let _ = view.update_in(cx, |view, _, cx| { view.style_config.prompting = false; view.style_config.error = Some(error.to_string()); cx.notify(); }); return; },
+                Ok(Err(error)) => {
+                    if let Err(update_error) = view.update_in(cx, |view, _, cx| { view.style_config.prompting = false; view.style_config.error = Some(error.to_string()); cx.notify(); }) {
+                        eprintln!("Style theme import error lost window: {update_error}");
+                    }
+                    return;
+                }
+                Err(error) => {
+                    if let Err(update_error) = view.update_in(cx, |view, _, cx| { view.style_config.prompting = false; view.style_config.error = Some(error.to_string()); cx.notify(); }) {
+                        eprintln!("Style theme import prompt lost window: {update_error}");
+                    }
+                    return;
+                }
             };
-            let Some(paths) = paths else { let _ = view.update_in(cx, |view, _, cx| { view.style_config.prompting = false; cx.notify(); }); return; };
+            let Some(paths) = paths else {
+                if let Err(error) = view.update_in(cx, |view, _, cx| { view.style_config.prompting = false; cx.notify(); }) {
+                    eprintln!("Style theme import cancel lost window: {error}");
+                }
+                return;
+            };
             for path in paths {
-                let _ = view.update_in(cx, |view, _, cx| {
+                if let Err(error) = view.update_in(cx, |view, _, cx| {
                     if view.style_config.root != root { return; }
-                    let result = view.settings_store.as_ref().ok_or_else(|| io::Error::other("配置目录不可用")).and_then(|store| view.style_config.config.import(&path, store));
+                    let result = view.settings_store.as_ref().ok_or_else(|| io::Error::other("Configuration directory is unavailable")).and_then(|store| view.style_config.config.import(&path, store));
                     if let Err(error) = result {
                         view.style_config.error = Some(error.to_string());
-                        view.notify_editor_error(format!("样式主题导入失败：{error}"), cx);
+                        view.notify_editor_error(format!("Style theme import failed: {error}"), cx);
                     }
-                });
+                }) {
+                    eprintln!("Style theme import lost window: {error}");
+                    return;
+                }
             }
-            let _ = view.update_in(cx, |view, _, cx| { view.style_config.prompting = false; cx.notify(); });
+            if let Err(error) = view.update_in(cx, |view, _, cx| { view.style_config.prompting = false; cx.notify(); }) {
+                eprintln!("Style theme import completion lost window: {error}");
+            }
         }));
         cx.notify();
     }

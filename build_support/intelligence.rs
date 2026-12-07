@@ -20,7 +20,7 @@ pub fn generate(manifest: &Path, out: &Path) -> Result<(), Box<dyn Error>> {
     let apis = api_json
         .as_object()
         .ok_or_else(|| invalid("API catalog must be an object"))?;
-    let mut generated = String::from("const BUNDLED_APIS: &[(&str, &str)] = &[\n");
+    let mut generated = String::from("const BUNDLED_APIS: &[(&str, &[u8])] = &[\n");
     for (index, (key, value)) in apis.iter().enumerate() {
         validate_node(value).map_err(|error| invalid(format!("API {key}: {error}")))?;
         let children = value["children"]
@@ -31,11 +31,14 @@ pub fn generate(manifest: &Path, out: &Path) -> Result<(), Box<dyn Error>> {
                 return Err(invalid(format!("missing API keyword name: {key}")).into());
             }
         }
-        let filename = format!("api-{index}.json");
-        fs::write(destination.join(&filename), serde_json::to_vec(value)?)?;
+        let filename = format!("api-{index}.json.deflate");
+        let raw = serde_json::to_vec(value)?;
+        let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
+        io::Write::write_all(&mut encoder, &raw)?;
+        fs::write(destination.join(&filename), encoder.finish()?)?;
         writeln!(
             generated,
-            "    ({key:?}, include_str!(concat!(env!(\"OUT_DIR\"), \"/intelligence/{filename}\"))),"
+            "    ({key:?}, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/intelligence/{filename}\"))),"
         )?;
     }
     generated.push_str("];\n");
@@ -57,10 +60,14 @@ pub fn generate(manifest: &Path, out: &Path) -> Result<(), Box<dyn Error>> {
         } else {
             validate_node(&value)?;
         }
-        fs::write(destination.join(source), serde_json::to_vec(&value)?)?;
+        let raw = serde_json::to_vec(&value)?;
+        let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
+        io::Write::write_all(&mut encoder, &raw)?;
+        let packed_name = format!("{source}.deflate");
+        fs::write(destination.join(&packed_name), encoder.finish()?)?;
         writeln!(
             generated,
-            "const {constant}: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/intelligence/{source}\"));"
+            "const {constant}: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/intelligence/{packed_name}\"));"
         )?;
     }
     fs::write(out.join("intelligence_generated.rs"), generated)?;

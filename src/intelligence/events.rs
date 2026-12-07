@@ -74,10 +74,10 @@ impl Default for Settings {
         Self {
             auto_insert: Default::default(),
             maintain_indent: Default::default(),
-            automatic: Some(CompletionMode::ApiAndWords),
+            automatic: None,
             completion: CompletionOptions::default(),
             submit: SubmitOptions::default(),
-            function_parameters: true,
+            function_parameters: false,
             brief: false,
         }
     }
@@ -104,10 +104,10 @@ impl Settings {
         };
         let settings = &settings["auto-completion"];
         result.automatic = match settings["autoCAction"].as_u64() {
-            Some(0) => None,
             Some(1) => Some(CompletionMode::Api),
             Some(2) => Some(CompletionMode::Words),
-            _ => Some(CompletionMode::ApiAndWords),
+            Some(3) => Some(CompletionMode::ApiAndWords),
+            _ => None,
         };
         if let Some(length) = settings["triggerFromNbChar"].as_u64() {
             result.completion.minimum_prefix = length.clamp(1, 9) as usize;
@@ -115,7 +115,7 @@ impl Settings {
         result.completion.ignore_numbers = boolean(&settings["autoCIgnoreNumbers"], true);
         result.submit.enter = boolean(&settings["insertSelectedItemUseENTER"], true);
         result.submit.tab = boolean(&settings["insertSelectedItemUseTAB"], true);
-        result.function_parameters = boolean(&settings["funcParams"], true);
+        result.function_parameters = boolean(&settings["funcParams"], false);
         result.brief = boolean(&settings["autoCBrief"], false);
         result
     }

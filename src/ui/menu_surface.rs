@@ -4,6 +4,32 @@ use crate::menu::{
     DocumentCommand, DocumentControl, MenuEntry, MultiSelectionCommand, TransformationAvailability,
 };
 
+pub(super) struct MenuUiState {
+    pub(super) scroll: Vec<gpui::ScrollHandle>,
+    pub(super) root_scroll: gpui::ScrollHandle,
+    pub(super) root_reveal: Option<(usize, gpui::Pixels, gpui::Pixels)>,
+    pub(super) font_family: RefCell<Option<(String, String)>>,
+    pub(super) highlight_depth: usize,
+    pub(super) anchor: Option<gpui::Point<gpui::Pixels>>,
+    pub(super) submenu_only: bool,
+    pub(super) right_shortcuts_hidden: bool,
+}
+
+impl MenuUiState {
+    pub(super) fn new() -> Self {
+        Self {
+            scroll: Vec::new(),
+            root_scroll: gpui::ScrollHandle::new(),
+            root_reveal: None,
+            font_family: RefCell::new(None),
+            highlight_depth: 0,
+            anchor: None,
+            submenu_only: false,
+            right_shortcuts_hidden: false,
+        }
+    }
+}
+
 pub(super) const DEFAULT_FONT_NAME: &str = "PingFang SC";
 pub(super) const DEFAULT_FONT_SIZE: i64 = 14;
 const MENU_MIN_ROW_HEIGHT: f32 = 22.;
@@ -18,7 +44,7 @@ const MENU_ROOT_MIN_WIDTH: f32 = 192.;
 
 pub(super) fn font_family(view: &MatrixWindow, installed: impl FnOnce() -> Vec<String>) -> String {
     let requested = view.pref_string("MenuFont.fontName", DEFAULT_FONT_NAME).trim().to_owned();
-    if let Some((key, family)) = view.menu_font_family.borrow().as_ref()
+    if let Some((key, family)) = view.menu_ui.font_family.borrow().as_ref()
         && *key == requested {
         return family.clone();
     }
@@ -27,7 +53,7 @@ pub(super) fn font_family(view: &MatrixWindow, installed: impl FnOnce() -> Vec<S
     names.push(system.clone());
     let fallback = names.iter().find(|name| name.eq_ignore_ascii_case(DEFAULT_FONT_NAME)).cloned().unwrap_or(system);
     let family = names.iter().find(|name| name.eq_ignore_ascii_case(&requested)).cloned().unwrap_or(fallback);
-    *view.menu_font_family.borrow_mut() = Some((requested, family.clone()));
+    *view.menu_ui.font_family.borrow_mut() = Some((requested, family.clone()));
     family
 }
 
@@ -154,8 +180,8 @@ fn localize_context_menu(xml: &str, filename: &str, definitions: &[crate::menu::
 
 impl MatrixWindow {
     pub(super) fn symbol_menu_open(&self) -> bool {
-        self.menu_anchor.is_some()
-            && self.menu_submenu_only
+        self.menu_ui.anchor.is_some()
+            && self.menu_ui.submenu_only
             && self
                 .menu_bar
                 .popup_entries(0)
@@ -195,8 +221,8 @@ impl MatrixWindow {
             cx,
         );
         if self.menu_bar.mode() == MenuMode::Open {
-            self.menu_anchor = Some(position);
-            self.menu_submenu_only = true;
+            self.menu_ui.anchor = Some(position);
+            self.menu_ui.submenu_only = true;
             self.symbol_menu_selection_visible = false;
             cx.notify();
         }
@@ -239,8 +265,8 @@ impl MatrixWindow {
             })
             .collect();
         self.menu_input(MenuEvent::OpenDocuments(documents), window, cx);
-        self.menu_anchor = Some(position);
-        self.menu_submenu_only = false;
+        self.menu_ui.anchor = Some(position);
+        self.menu_ui.submenu_only = false;
         cx.notify();
     }
 
@@ -274,8 +300,8 @@ impl MatrixWindow {
         );
         self.menu_input(MenuEvent::OpenContext(root, entries), window, cx);
         if self.menu_bar.mode() == MenuMode::Open {
-            self.menu_anchor = Some(position);
-            self.menu_submenu_only = false;
+            self.menu_ui.anchor = Some(position);
+            self.menu_ui.submenu_only = false;
             cx.notify();
         }
     }
@@ -758,17 +784,17 @@ fn popup_max_height(anchored: bool, viewport: gpui::Size<gpui::Pixels>, metrics:
 
 pub(super) fn scroll_selected(view: &mut MatrixWindow, window: &Window) {
     let metrics = MenuMetrics::new(view, window);
-    while view.menu_scroll.len() < view.menu_bar.popup_count() {
-        view.menu_scroll.push(gpui::ScrollHandle::new());
+    while view.menu_ui.scroll.len() < view.menu_bar.popup_count() {
+        view.menu_ui.scroll.push(gpui::ScrollHandle::new());
     }
-    let max_height = popup_max_height(view.menu_anchor.is_some(), window.viewport_size(), &metrics);
+    let max_height = popup_max_height(view.menu_ui.anchor.is_some(), window.viewport_size(), &metrics);
     for (depth, index) in view.menu_bar.selected_path().iter().enumerate() {
         let Some(entries) = view.menu_bar.popup_entries(depth) else { continue; };
         let Some(entry) = entries.get(*index) else { continue; };
         let content_height = entries.iter().map(|entry| row_height(entry, &metrics)).sum::<gpui::Pixels>();
         let visible_height = content_height.min(max_height - px(MENU_BORDER * 2.));
         let item_top = entries.iter().take(*index).map(|entry| row_height(entry, &metrics)).sum::<gpui::Pixels>();
-        let scroll = &view.menu_scroll[depth];
+        let scroll = &view.menu_ui.scroll[depth];
         let mut offset = scroll.offset();
         offset.y = offset.y.max(visible_height - content_height).min(px(0.));
         if item_top + offset.y < px(0.) {
@@ -804,7 +830,7 @@ pub(super) fn render(
     let dark = view.dark;
     let document_controls = DocumentControl::ALL
         .into_iter()
-        .filter(|_| !view.menu_right_shortcuts_hidden)
+        .filter(|_| !view.menu_ui.right_shortcuts_hidden)
         .map(|control| {
             let id = match control {
                 DocumentControl::New => "menu-new-document",
@@ -858,13 +884,13 @@ pub(super) fn render(
     let selected = view.menu_bar.selected_path().to_vec();
     let definitions = view.menu_bar.definitions().to_vec();
     let total_columns = view.menu_bar.popup_count();
-    let anchor = view.menu_anchor;
+    let anchor = view.menu_ui.anchor;
     let symbol_popup = view.symbol_menu_open();
     let configured_popup = view.menu_bar.configured_context_menu_open();
     let symbol_selection_visible = view.symbol_menu_selection_visible;
-    let first_depth = usize::from(anchor.is_some() && view.menu_submenu_only && total_columns > 1);
-    while view.menu_scroll.len() < total_columns {
-        view.menu_scroll.push(gpui::ScrollHandle::new());
+    let first_depth = usize::from(anchor.is_some() && view.menu_ui.submenu_only && total_columns > 1);
+    while view.menu_ui.scroll.len() < total_columns {
+        view.menu_ui.scroll.push(gpui::ScrollHandle::new());
     }
     let viewport = window.viewport_size();
     let measure = |text: &str| window.text_system().shape_line(
@@ -918,16 +944,16 @@ pub(super) fn render(
                 + px(13.)
         })
         .collect::<Vec<_>>();
-    let roots_width = (viewport.width - px(if view.menu_right_shortcuts_hidden { 4. } else { 76. })).max(px(1.));
+    let roots_width = (viewport.width - px(if view.menu_ui.right_shortcuts_hidden { 4. } else { 76. })).max(px(1.));
     let total_root_width = root_widths.iter().copied().sum::<gpui::Pixels>();
     let root_prefix = root_widths.iter().take(root).copied().sum::<gpui::Pixels>();
-    let mut root_offset = view.menu_root_scroll.offset();
+    let mut root_offset = view.menu_ui.root_scroll.offset();
     root_offset.x = root_offset.x.max((roots_width - total_root_width).min(px(0.))).min(px(0.));
     if mode == MenuMode::Closed {
-        view.menu_root_reveal = None;
+        view.menu_ui.root_reveal = None;
     } else {
         let target = (root, roots_width, total_root_width);
-        if view.menu_root_reveal != Some(target) {
+        if view.menu_ui.root_reveal != Some(target) {
             if let Some(width) = root_widths.get(root) {
                 if root_prefix + root_offset.x < px(0.) {
                     root_offset.x = -root_prefix;
@@ -935,10 +961,10 @@ pub(super) fn render(
                     root_offset.x = roots_width - root_prefix - *width;
                 }
             }
-            view.menu_root_reveal = Some(target);
+            view.menu_ui.root_reveal = Some(target);
         }
     }
-    view.menu_root_scroll.set_offset(root_offset);
+    view.menu_ui.root_scroll.set_offset(root_offset);
     let root_left = (root_prefix + root_offset.x).max(px(0.));
     let left = anchor.map_or(root_left, |position| position.x)
         .min((viewport.width - widths.first().copied().unwrap_or(px(0.))).max(px(0.)))
@@ -1001,7 +1027,7 @@ pub(super) fn render(
                 .unwrap_or_else(|| "Submenu".into())
         };
         let prefix = selected[..depth].to_vec();
-        let scroll = view.menu_scroll[depth].clone();
+        let scroll = view.menu_ui.scroll[depth].clone();
         let mut offset = scroll.offset();
         offset.y = offset.y.max((height - px(MENU_BORDER * 2.) - content_height).min(px(0.))).min(px(0.));
         scroll.set_offset(offset);
@@ -1031,7 +1057,7 @@ pub(super) fn render(
                         .into_any_element();
                 }
                 let enabled = entry.enabled(&|command| available.allows(command));
-                let is_selected = depth < view.menu_highlight_depth && selected.get(depth) == Some(&index);
+                let is_selected = depth < view.menu_ui.highlight_depth && selected.get(depth) == Some(&index);
                 let checked_action = entry.command().map(MenuEntry::Action);
                 let checked_entry = checked_action.as_ref().unwrap_or(&entry);
                 let checked = match checked_entry {
@@ -1174,8 +1200,8 @@ pub(super) fn render(
                             && (!symbol_popup || view.symbol_menu_selection_visible)
                             && (!submenu || view.menu_bar.popup_count() > hover_path.len())
                         {
-                            if view.menu_highlight_depth != hover_path.len() {
-                                view.menu_highlight_depth = hover_path.len();
+                            if view.menu_ui.highlight_depth != hover_path.len() {
+                                view.menu_ui.highlight_depth = hover_path.len();
                                 cx.notify();
                             }
                             return;
@@ -1419,7 +1445,7 @@ pub(super) fn render(
                 .on_mouse_down_out(cx.listener(|view, _, window, cx| {
                     if view.menu_bar.mode() != MenuMode::Closed
                         && !view.menu_bar.document_menu_open()
-                        && view.menu_anchor.is_none()
+                        && view.menu_ui.anchor.is_none()
                     {
                         view.menu_input(MenuEvent::Dismiss, window, cx);
                     }
@@ -1436,7 +1462,7 @@ pub(super) fn render(
                             .flex_1()
                             .min_w(px(0.))
                             .overflow_x_scroll()
-                            .track_scroll(&view.menu_root_scroll)
+                            .track_scroll(&view.menu_ui.root_scroll)
                             .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
                             .children(triggers))
                         .child(

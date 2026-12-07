@@ -421,6 +421,7 @@ struct DocumentCore {
     working_selection_changed: bool,
     saved_version: u64,
     buffer_dirty: bool,
+    unsynchronized: bool,
     loaded_dirty: bool,
     next_version: u64,
     read_only: bool,
@@ -475,6 +476,7 @@ impl DocumentCore {
             working_selection_changed: false,
             saved_version: 0,
             buffer_dirty: false,
+            unsynchronized: false,
             loaded_dirty: false,
             next_version: 1,
             read_only: false,
@@ -562,6 +564,7 @@ impl DocumentCore {
         self.validate_save_snapshot(snapshot)?;
         let was_modified = self.is_modified();
         self.saved_version = snapshot.version;
+        self.unsynchronized = false;
         if Arc::ptr_eq(&self.change_history_epoch, &snapshot.change_history_epoch) {
             if snapshot.version == self.current.version {
                 self.apply_change_event(crate::change_history::Event::Saved);
@@ -737,7 +740,7 @@ impl DocumentCore {
 
     fn notify_savepoint(&mut self) {
         self.buffer_dirty =
-            self.is_modified() || (self.loaded_dirty && !self.can_undo() && self.buffer_dirty);
+            self.unsynchronized || self.is_modified() || (self.loaded_dirty && !self.can_undo() && self.buffer_dirty);
     }
 
     pub fn can_undo(&self) -> bool {
@@ -872,6 +875,7 @@ impl DocumentCore {
 
     pub fn mark_saved(&mut self) {
         self.saved_version = self.current.version;
+        self.unsynchronized = false;
         self.apply_change_event(crate::change_history::Event::Saved);
         self.notify_savepoint();
         self.may_coalesce = false;
@@ -1155,6 +1159,11 @@ impl Document {
     }
     pub(crate) fn set_buffer_dirty(&self, dirty: bool) {
         lock(&self.core).buffer_dirty = dirty;
+    }
+    pub(crate) fn mark_unsynchronized(&self) {
+        let mut core = lock(&self.core);
+        core.unsynchronized = true;
+        core.buffer_dirty = true;
     }
     pub(crate) fn composition_revision(&self) -> Arc<()> {
         lock(&self.core).composition_revision.clone()
@@ -1821,6 +1830,9 @@ impl Document {
 
     pub fn is_modified(&self) -> bool {
         lock(&self.core).is_modified()
+    }
+    pub(crate) fn has_text_edits(&self) -> bool {
+        lock(&self.core).next_version > 1
     }
     pub fn can_undo(&self) -> bool {
         lock(&self.core).can_undo()

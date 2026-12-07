@@ -963,8 +963,18 @@ impl MatrixWindow {
                 key_scroll.set_offset(if horizontal { gpui::point(next, key_scroll.offset().y) } else { gpui::point(key_scroll.offset().x, next) });
                 cx.stop_propagation(); cx.notify();
             }))
-            .child(gpui::canvas(|_, _, _| (), move |bounds, _, window, _| {
-                paint_bounds.set(bounds);
+            .child({
+                let move_listener = cx.listener(move |view, event: &gpui::MouseMoveEvent, _, cx| {
+                    if view.shortcut_mapper.scroll_grab[axis].get().is_some() {
+                        view.move_shortcut_scrollbar(event, cx);
+                        cx.stop_propagation();
+                    }
+                });
+                gpui::canvas(|_, _, _| (), move |bounds, _, window, _| {
+                    window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, window, cx| {
+                        if phase == gpui::DispatchPhase::Capture { move_listener(event, window, cx); }
+                    });
+                    paint_bounds.set(bounds);
                 let length = dialog_font::logical(if horizontal { bounds.size.width } else { bounds.size.height });
                 let viewport = dialog_font::logical(if horizontal { paint_scroll.bounds().size.width } else { paint_scroll.bounds().size.height });
                 let maximum = dialog_font::logical(if horizontal { paint_scroll.max_offset().x } else { paint_scroll.max_offset().y }).max(0.);
@@ -976,7 +986,8 @@ impl MatrixWindow {
                     let thumb_bounds = if horizontal { gpui::Bounds::new(gpui::point(bounds.left() + px(top), bounds.top() + px(2.)), size(px(thumb), px(GRID_SCROLLBAR - 4.))) } else { gpui::Bounds::new(gpui::point(bounds.left() + px(2.), bounds.top() + px(top)), size(px(GRID_SCROLLBAR - 4.), px(thumb))) };
                     window.paint_quad(gpui::fill(thumb_bounds, rgb(if dark { 0x666666 } else { 0xcdcdcd })));
                 }
-            }).size_full());
+            }).size_full()
+            });
         for (end, label) in [(false, if horizontal { "‹" } else { "⌃" }), (true, if horizontal { "›" } else { "⌄" })] {
             let mut arrow = div().absolute().size(px(GRID_SCROLLBAR)).text_center().line_height(px(GRID_SCROLLBAR)).text_color(rgb(if dark { 0xb0b0b0 } else { 0x606060 })).child(label);
             arrow = if horizontal { arrow.top(px(0.)).when(end, |arrow| arrow.right(px(0.))).when(!end, |arrow| arrow.left(px(0.))) } else { arrow.left(px(0.)).when(end, |arrow| arrow.bottom(px(0.))).when(!end, |arrow| arrow.top(px(0.))) };

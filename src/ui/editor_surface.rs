@@ -207,6 +207,7 @@ struct EditorLayout {
     key: EditorLayoutKey,
     rows: VisualRows,
     shapes: std::cell::RefCell<std::collections::BTreeMap<usize, Arc<EditorShapedLine>>>,
+    line_hashes: Vec<u64>,
     starts: Vec<usize>,
     ends: Vec<usize>,
     content_width: std::cell::Cell<Pixels>,
@@ -893,15 +894,37 @@ impl MatrixWindow {
             return layout.clone();
         }
         let width_key = key.width;
-        let shapes: std::collections::BTreeMap<usize, Arc<EditorShapedLine>> = self.editor_chrome.layout.as_ref()
-            .filter(|layout| {
-                key.width = layout.key.width;
+        let same_except_width = self.editor_chrome.layout.as_ref().is_some_and(|layout| {
+            key.width = layout.key.width;
+            let reusable = layout.key == key;
+            key.width = width_key;
+            reusable
+        });
+        let revision_key = key.revision.clone();
+        let reuse_by_line_hash = !same_except_width
+            && !key.syntax_highlighting
+            && !key.clickable_links
+            && key.selected_foreground.is_none()
+            && self.editor_chrome.layout.as_ref().is_some_and(|layout| {
+                key.revision = layout.key.revision.clone();
                 let reusable = layout.key == key;
-                key.width = width_key;
+                key.revision = revision_key.clone();
                 reusable
-            })
-            .map(|layout| layout.shapes.borrow().clone())
-            .unwrap_or_default();
+            });
+        let mut shapes: std::collections::BTreeMap<usize, Arc<EditorShapedLine>> =
+            if same_except_width {
+                self.editor_chrome
+                    .layout
+                    .as_ref()
+                    .map(|layout| layout.shapes.borrow().clone())
+                    .unwrap_or_default()
+            } else {
+                std::collections::BTreeMap::new()
+            };
+        let previous_layout = reuse_by_line_hash
+            .then(|| self.editor_chrome.layout.as_ref())
+            .flatten();
+        let mut line_hashes = Vec::new();
         let text = self.editor().display_snapshot();
         let mut rows = VisualRows::default();
         let mut starts = Vec::new();
@@ -926,11 +949,22 @@ impl MatrixWindow {
         let baseline = self.editor_style_baseline();
         if self.editor_word_wrap_enabled() {
             for (logical, raw_bytes) in self.editor().display_byte_snapshot().lines().enumerate() {
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                std::hash::Hash::hash(raw_bytes.as_slice(), &mut hasher);
+                let hash = std::hash::Hasher::finish(&hasher);
+                line_hashes.push(hash);
                 let raw = text.line(logical, LineType::LF_CR).to_string();
                 let content = raw.trim_end_matches(['\r', '\n']);
-                let fresh_shape;
-                let (start, shape) = if let Some(shape) = shapes.get(&logical) {
-                    (text.line_to_byte_idx(logical, LineType::LF_CR), shape.as_ref())
+                let cached_shape = shapes.get(&logical).cloned().or_else(|| {
+                    previous_layout.and_then(|layout| {
+                        (layout.line_hashes.get(logical) == Some(&hash))
+                            .then(|| layout.shapes.borrow().get(&logical).cloned())
+                            .flatten()
+                    })
+                });
+                let (start, shape) = if let Some(shape) = cached_shape {
+                    shapes.entry(logical).or_insert_with(|| Arc::clone(&shape));
+                    (text.line_to_byte_idx(logical, LineType::LF_CR), shape)
                 } else {
                     let (start, shape) = shape_editor_row(
                         self,
@@ -941,8 +975,9 @@ impl MatrixWindow {
                         baseline,
                         window,
                     );
-                    fresh_shape = shape;
-                    (start, &fresh_shape)
+                    let shape = Arc::new(shape);
+                    shapes.insert(logical, Arc::clone(&shape));
+                    (start, shape)
                 };
                 starts.push(start);
                 ends.push(start + content.len());
@@ -1010,6 +1045,7 @@ impl MatrixWindow {
             key,
             rows,
             shapes: std::cell::RefCell::new(shapes),
+            line_hashes,
             starts,
             ends,
             content_width: std::cell::Cell::new(content_width),
@@ -3864,7 +3900,17 @@ impl MatrixWindow {
                 }),
             )
             .child(paint_view.cached(gpui::StyleRefinement::default().size(gpui::relative(1.))))
-            .child(
+            .child({
+                let scrollbar_drag_move = cx.listener(move |view, event: &MouseMoveEvent, window, cx| {
+                    if view.pane == pane && view.editor_chrome.drag.is_some() {
+                        if event.pressed_button != Some(MouseButton::Left) {
+                            view.editor_chrome.clear_drag();
+                            return;
+                        }
+                        view.editor_mouse_move(event, window, cx);
+                        cx.stop_propagation();
+                    }
+                });
                 div()
                     .id("editor-scrollbar-vertical")
                     .debug_selector(move || format!("editor-scrollbar-vertical-{}", pane as usize))
@@ -3873,8 +3919,18 @@ impl MatrixWindow {
                     .top(px(0.))
                     .bottom(px(SCROLLBAR_SIZE))
                     .w(px(SCROLLBAR_SIZE))
-                    .cursor(CursorStyle::Arrow),
-            )
+                    .cursor(CursorStyle::Arrow)
+                    .child(
+                        gpui::canvas(|_, _, _| (), move |_, _, window, _| {
+                            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                                if phase == gpui::DispatchPhase::Capture {
+                                    scrollbar_drag_move(event, window, cx);
+                                }
+                            });
+                        })
+                        .size_full(),
+                    )
+            })
             .child(
                 div()
                     .id("editor-scrollbar-horizontal")

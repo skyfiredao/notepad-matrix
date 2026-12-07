@@ -598,6 +598,12 @@ impl InstanceServer {
             Err(error) => Err(error),
         }
     }
+
+    pub fn clone_blocking_listener(&self) -> io::Result<std::os::unix::net::UnixListener> {
+        let listener = self.listener.try_clone()?;
+        listener.set_nonblocking(false)?;
+        Ok(listener)
+    }
 }
 
 #[cfg(unix)]
@@ -610,6 +616,9 @@ impl Drop for InstanceServer {
 
 #[cfg(unix)]
 impl PendingLaunch {
+    pub fn from_stream(stream: std::os::unix::net::UnixStream) -> Self {
+        Self { stream }
+    }
     pub fn read(mut self) -> io::Result<LaunchRequest> {
         use std::io::Read;
         self.stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;

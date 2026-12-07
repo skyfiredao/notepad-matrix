@@ -25,12 +25,39 @@ enum Diagram {
         image: Arc<gpui::Image>,
         width: f32,
         height: f32,
-        pixels: u64,
+        loaded: std::rc::Rc<std::cell::Cell<bool>>,
     },
     Error(String),
 }
 
-const DIAGRAM_PIXEL_BUDGET: u64 = 32_000_000;
+struct DiagramImage;
+
+impl gpui::Asset for DiagramImage {
+    type Source = (Arc<gpui::Image>, usize);
+    type Output = Result<Arc<gpui::RenderImage>, gpui::ImageCacheError>;
+
+    fn load(
+        source: Self::Source,
+        cx: &mut App,
+    ) -> impl std::future::Future<Output = Self::Output> + Send + 'static {
+        let renderer = cx.svg_renderer();
+        async move { source.0.to_image_data(renderer).map_err(Into::into) }
+    }
+}
+
+impl Diagram {
+    fn unload(&self, cx: &mut App) {
+        if let Self::Image { image, loaded, .. } = self
+            && loaded.replace(false)
+        {
+            let source = (image.clone(), Arc::as_ptr(image) as usize);
+            if let Some(Ok(image)) = cx.fetch_asset::<DiagramImage>(&source) {
+                cx.defer(move |cx| cx.drop_image(image, None));
+            }
+            cx.remove_asset::<DiagramImage>(&source);
+        }
+    }
+}
 
 struct PreviewMenu {
     position: gpui::Point<gpui::Pixels>,
@@ -193,7 +220,7 @@ impl TableLayout {
     }
 }
 
-fn decode_diagram(value: &serde_json::Value, remaining_pixels: &mut u64) -> Diagram {
+fn decode_diagram(value: &serde_json::Value) -> Diagram {
     use objc2::AnyThread;
     use objc2_foundation::{NSData, NSDataBase64DecodingOptions, NSString};
     let decoded = (|| {
@@ -220,21 +247,14 @@ fn decode_diagram(value: &serde_json::Value, remaining_pixels: &mut u64) -> Diag
         }
         let bitmap_width = u32::from_be_bytes(bytes.get(16..20)?.try_into().ok()?);
         let bitmap_height = u32::from_be_bytes(bytes.get(20..24)?.try_into().ok()?);
-        let pixels = u64::from(bitmap_width) * u64::from(bitmap_height);
         if bitmap_width == 0 || bitmap_height == 0 || bitmap_width > 8192 || bitmap_height > 8192 {
             return None;
         }
-        if pixels > *remaining_pixels {
-            return Some(Diagram::Error(
-                "Preview diagram image limit reached (32 million pixels)".into(),
-            ));
-        }
-        *remaining_pixels -= pixels;
         Some(Diagram::Image {
             image: Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes)),
             width,
             height,
-            pixels,
+            loaded: Default::default(),
         })
     })();
     decoded.unwrap_or_else(|| {
@@ -673,6 +693,9 @@ impl MatrixWindow {
         self.markdown_preview.document = None;
         self.markdown_preview.diagram_task = None;
         self.markdown_preview.renderer = None;
+        for diagram in self.markdown_preview.diagrams.values() {
+            diagram.unload(cx);
+        }
         self.markdown_preview.diagrams.clear();
         self.markdown_preview.tables.clear();
         self.markdown_preview.selection.clear();
@@ -766,6 +789,9 @@ impl MatrixWindow {
                     .as_ref()
                     .is_some_and(|previous| previous.dark != owner.dark)
                 {
+                    for diagram in view.markdown_preview.diagrams.values() {
+                        diagram.unload(cx);
+                    }
                     view.markdown_preview.diagrams.clear();
                 }
                 view.markdown_preview.tables = table_layouts(&document);
@@ -798,7 +824,11 @@ impl MatrixWindow {
             })
             .collect::<std::collections::BTreeSet<_>>();
         self.markdown_preview.diagrams.retain(|source, diagram| {
-            sources.contains(source) && matches!(diagram, Diagram::Image { .. })
+            let retain = sources.contains(source) && matches!(diagram, Diagram::Image { .. });
+            if !retain {
+                diagram.unload(cx);
+            }
+            retain
         });
         let missing = sources
             .into_iter()
@@ -808,90 +838,83 @@ impl MatrixWindow {
             return;
         }
         let owner = self.markdown_preview.completed.clone();
-        let mut remaining_pixels = DIAGRAM_PIXEL_BUDGET.saturating_sub(
-            self.markdown_preview
-                .diagrams
-                .values()
-                .map(|diagram| {
-                    if let Diagram::Image { pixels, .. } = diagram {
-                        *pixels
-                    } else {
-                        0
-                    }
-                })
-                .sum(),
-        );
         let executor = cx.background_executor().clone();
         self.markdown_preview.diagram_task = Some(cx.spawn(async move |view, cx| {
             executor.timer(std::time::Duration::from_millis(150)).await;
-            for source in missing {
-                let started = view.update(cx, |view, _| {
-                    if !view.markdown_preview.visible || view.markdown_preview.requested != owner {
-                        return Ok(None);
-                    }
-                    super::mermaid::Renderer::start(&[source.as_ref()], view.dark).map(
-                        |(renderer, receiver)| {
-                            view.markdown_preview.renderer = Some(renderer);
-                            Some(receiver)
-                        },
-                    )
-                });
-                let result = match started {
-                    Ok(Ok(Some(receiver))) => {
-                        let timeout = Box::pin(executor.timer(std::time::Duration::from_secs(30)));
-                        match futures::future::select(receiver, timeout).await {
-                            futures::future::Either::Left((Ok(result), _)) => result,
-                            futures::future::Either::Left((Err(_), _)) => {
-                                Err("Mermaid renderer stopped before completing".to_string())
-                            }
-                            futures::future::Either::Right(_) => {
-                                Err("Mermaid rendering timed out".to_string())
-                            }
+            let batch: Vec<&str> = missing.iter().map(AsRef::as_ref).collect();
+            let started = view.update(cx, |view, _| {
+                if !view.markdown_preview.visible || view.markdown_preview.requested != owner {
+                    return Ok(None);
+                }
+                super::mermaid::Renderer::start(&batch, view.dark).map(
+                    |(renderer, receiver)| {
+                        view.markdown_preview.renderer = Some(renderer);
+                        Some(receiver)
+                    },
+                )
+            });
+            let result = match started {
+                Ok(Ok(Some(receiver))) => {
+                    let timeout = Box::pin(executor.timer(std::time::Duration::from_secs(
+                        30u64.saturating_mul((missing.len() as u64).min(4)),
+                    )));
+                    match futures::future::select(receiver, timeout).await {
+                        futures::future::Either::Left((Ok(result), _)) => result,
+                        futures::future::Either::Left((Err(_), _)) => {
+                            Err("Mermaid renderer stopped before completing".to_string())
                         }
-                    }
-                    Ok(Err(error)) => Err(error),
-                    Ok(Ok(None)) | Err(_) => return,
-                };
-                let diagram = result.and_then(|text| {
-                    let value: serde_json::Value =
-                        serde_json::from_str(&text).map_err(|error| error.to_string())?;
-                    match value.as_array() {
-                        Some(rows) if rows.len() == 1 => {
-                            Ok(decode_diagram(&rows[0], &mut remaining_pixels))
+                        futures::future::Either::Right(_) => {
+                            Err("Mermaid rendering timed out".to_string())
                         }
-                        _ => Err(value
-                            .get("error")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("Mermaid returned an invalid response")
-                            .to_string()),
-                    }
-                });
-                let applied = view.update(cx, |view, cx| {
-                    if !view.markdown_preview.visible || view.markdown_preview.requested != owner {
-                        return false;
-                    }
-                    view.markdown_preview.renderer = None;
-                    view.markdown_preview
-                        .diagrams
-                        .insert(source, diagram.unwrap_or_else(Diagram::Error));
-                    view.markdown_preview.list.remeasure();
-                    cx.notify();
-                    true
-                });
-                match applied {
-                    Ok(true) => {}
-                    Ok(false) => return,
-                    Err(error) => {
-                        eprintln!("Mermaid result lost its preview: {error}");
-                        return;
                     }
                 }
+                Ok(Err(error)) => Err(error),
+                Ok(Ok(None)) | Err(_) => return,
+            };
+            let diagrams: Vec<Diagram> = match result.and_then(|text| {
+                let value: serde_json::Value =
+                    serde_json::from_str(&text).map_err(|error| error.to_string())?;
+                match value.as_array() {
+                    Some(rows) if rows.len() == missing.len() => {
+                        Ok(rows.iter().map(decode_diagram).collect())
+                    }
+                    _ => Err(value
+                        .get("error")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("Mermaid returned an invalid response")
+                        .to_string()),
+                }
+            }) {
+                Ok(diagrams) => diagrams,
+                Err(error) => (0..missing.len()).map(|_| Diagram::Error(error.clone())).collect(),
+            };
+            let applied = view.update(cx, |view, cx| {
+                if !view.markdown_preview.visible || view.markdown_preview.requested != owner {
+                    return false;
+                }
+                view.markdown_preview.renderer = None;
+                for (source, diagram) in missing.into_iter().zip(diagrams) {
+                    view.markdown_preview.diagrams.insert(source, diagram);
+                }
+                view.markdown_preview.list.remeasure();
+                cx.notify();
+                true
+            });
+            match applied {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(error) => {
+                    eprintln!("Mermaid result lost its preview: {error}");
+                    return;
+                }
             }
-            let _ = view.update(cx, |view, _| {
+            if let Err(error) = view.update(cx, |view, _| {
                 if view.markdown_preview.requested == owner {
                     view.markdown_preview.diagram_task = None;
                 }
-            });
+            }) {
+                eprintln!("Mermaid completion lost its preview: {error}");
+            }
         }));
     }
 
@@ -1062,6 +1085,7 @@ impl MatrixWindow {
 
     fn markdown_scrollbar(&self, cx: &mut Context<Self>) -> AnyElement {
         let list = self.markdown_preview.list.clone();
+        let entity = cx.weak_entity();
         let accessible = list.clone();
         let hint_width = self.markdown_preview.scroll_hint_width.clone();
         div()
@@ -1092,10 +1116,27 @@ impl MatrixWindow {
                     cx.stop_propagation();
                 }),
             )
-            .child(
+            .child({
+                let move_listener = cx.listener(|view, event: &gpui::MouseMoveEvent, _, cx| {
+                    if view.markdown_preview.scroll_grab.is_some() || view.markdown_preview.table_scroll_grab.is_some() {
+                        view.markdown_scrollbar_move(event, cx);
+                        cx.stop_propagation();
+                    }
+                });
                 gpui::canvas(
                     |_, _, _| (),
-                    move |bounds, _, window, _| {
+                    move |bounds, _, window, cx| {
+                        window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, window, cx| {
+                            if phase == gpui::DispatchPhase::Capture { move_listener(event, window, cx); }
+                        });
+                        let entity = entity.clone();
+                        window.defer(cx, move |_, cx| {
+                            if let Err(error) = entity.update(cx, |view, cx| {
+                                view.unload_mermaid_images(cx);
+                            }) {
+                                eprintln!("Mermaid images lost their preview: {error}");
+                            }
+                        });
                         let width = list.viewport_bounds().size.width;
                         if hint_width.get() != Some(width) {
                             list.clone().with_uniform_item_height(px(36.));
@@ -1118,9 +1159,30 @@ impl MatrixWindow {
                         }
                     },
                 )
-                .size_full(),
-            )
+                .size_full()
+            })
             .into_any_element()
+    }
+
+    fn unload_mermaid_images(&self, cx: &mut Context<Self>) {
+        let Some(document) = &self.markdown_preview.document else { return; };
+        let viewport = self.markdown_preview.list.viewport_bounds();
+        let visible = document.rows.iter().enumerate()
+            .skip(self.markdown_preview.list.logical_scroll_top().item_ix)
+            .map_while(|(index, row)| {
+                let bounds = self.markdown_preview.list.bounds_for_item(index)?;
+                (bounds.top() < viewport.bottom() + px(256.)).then_some(row)
+            })
+            .filter_map(|row| match &row.content {
+                RowContent::Mermaid { body } => Some(body),
+                _ => None,
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        for (body, diagram) in &self.markdown_preview.diagrams {
+            if !visible.contains(body) {
+                diagram.unload(cx);
+            }
+        }
     }
 
     fn open_markdown_link(&mut self, destination: &str, owner: &Owner, cx: &mut Context<Self>) {
@@ -1341,7 +1403,7 @@ impl MatrixWindow {
                     image,
                     width,
                     height,
-                    ..
+                    loaded,
                 }) => {
                     let indent = (row.list_depth.saturating_add(row.quote_depth))
                         .saturating_mul(12)
@@ -1353,6 +1415,8 @@ impl MatrixWindow {
                         - if row.quote_depth != 0 { 4. } else { 0. })
                     .max(1.);
                     let displayed = available.min(*width);
+                    let source = (image.clone(), Arc::as_ptr(image) as usize);
+                    let loaded = loaded.clone();
                     div()
                         .id("markdown-mermaid")
                         .debug_selector(|| "markdown-mermaid".into())
@@ -1364,7 +1428,10 @@ impl MatrixWindow {
                         .justify_center()
                         .mb(px(8.))
                         .child(
-                            gpui::img(image.clone())
+                            gpui::img(move |window: &mut Window, cx: &mut App| {
+                                loaded.set(true);
+                                window.use_asset::<DiagramImage>(&source, cx)
+                            })
                                 .w(px(displayed))
                                 .h(px(displayed * height / width))
                                 .object_fit(gpui::ObjectFit::Contain),
