@@ -163,10 +163,14 @@ impl Render for PanelWindow {
             window_caption::frame()
                 .child(window_caption::title(title)
                     .id("panel-window-title")
-                    .on_mouse_down(MouseButton::Left, cx.listener(|_, _, window, cx| {
+                    .on_mouse_down(MouseButton::Left, cx.listener(|_, event: &gpui::MouseDownEvent, window, cx| {
                         cx.stop_propagation();
                         if matrix_surface::locked() { return; }
-                        window.start_window_move();
+                        if event.click_count == 2 {
+                            window.zoom_window();
+                        } else {
+                            window.start_window_move();
+                        }
                     })))
                 .child(button("panel-window-minimize", "Minimize", caption_icons::Icon::Minimize, "panel-window-minimize-icon")
                     .on_click(|_, window, cx| {

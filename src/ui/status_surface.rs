@@ -42,8 +42,8 @@ impl MatrixWindow {
         };
         self.menu_input(event, window, cx);
         if self.menu_bar.mode() == MenuMode::Open {
-            self.menu_anchor = Some(position);
-            self.menu_submenu_only = matches!(target, StatusMenu::Eol);
+            self.menu_ui.anchor = Some(position);
+            self.menu_ui.submenu_only = matches!(target, StatusMenu::Eol);
             cx.notify();
         }
     }

@@ -582,7 +582,7 @@ impl MatrixWindow {
     }
 
     pub(super) fn resume_folder_watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.folder.tree.visible() || self.folder.tree.root().is_none() {
+        if !self.folder.tree.visible() || self.folder.tree.root().is_none() || !window.is_window_active() {
             return;
         }
         if self.folder.scan_needed && !self.folder.scans.is_busy() {
@@ -597,18 +597,29 @@ impl MatrixWindow {
             let mut watch = FolderWatch::default();
             let mut first_poll = true;
             let mut watched_root = None;
+            let mut idle_polls: u32 = 0;
             loop {
-                let tree = match view.update_in(cx, |view, _, _| view.folder.tree.clone()) {
-                    Ok(tree) if tree.visible() => tree,
-                    Ok(_) => return,
+                let state = match view.update_in(cx, |view, window, _| {
+                    if !view.folder.tree.visible() {
+                        return None;
+                    }
+                    let active = window.is_window_active();
+                    Some((active, active.then(|| view.folder.tree.clone())))
+                }) {
+                    Ok(Some(state)) => state,
+                    Ok(None) => return,
                     Err(error) => {
                         eprintln!("folder watch lost document: {error}");
                         return;
                     }
                 };
+                let Some(tree) = state.1 else {
+                    return;
+                };
                 let root = tree.root().map(PathBuf::from);
                 if watched_root != root {
                     first_poll = true;
+                    idle_polls = 0;
                     watched_root = root.clone();
                 }
                 let token = cancel.clone();
@@ -624,6 +635,7 @@ impl MatrixWindow {
                     return;
                 }
                 let sampled = result.1.is_ok();
+                let changed = matches!(result.1, Ok(true)) || first_poll;
                 if let Err(error) = view.update_in(cx, |view, window, cx| {
                     if view.folder.tree.root() != root.as_deref() || !view.folder.tree.visible() {
                         return;
@@ -645,9 +657,17 @@ impl MatrixWindow {
                 if sampled {
                     first_poll = false;
                 }
-                cx.background_executor()
-                    .timer(std::time::Duration::from_secs(1))
-                    .await;
+                if changed {
+                    idle_polls = 0;
+                } else {
+                    idle_polls = idle_polls.saturating_add(1);
+                }
+                let interval = match idle_polls {
+                    0..=3 => std::time::Duration::from_secs(1),
+                    4..=10 => std::time::Duration::from_secs(2),
+                    _ => std::time::Duration::from_secs(5),
+                };
+                cx.background_executor().timer(interval).await;
             }
         }));
     }
@@ -1084,6 +1104,12 @@ impl MatrixWindow {
         let key_scroll = scroll.clone();
         let bounds = self.folder.horizontal_scroll_bounds.clone();
         let paint_bounds = bounds.clone();
+        let move_listener = cx.listener(|view, event: &gpui::MouseMoveEvent, _, cx| {
+            if view.folder.horizontal_scroll_grab.get().is_some() {
+                view.move_folder_horizontal_scrollbar(event, cx);
+                cx.stop_propagation();
+            }
+        });
         let dark = self.dark;
         let mut bar = div().id("folder-horizontal-scrollbar")
             .debug_selector(|| "folder-horizontal-scrollbar".into())
@@ -1123,6 +1149,9 @@ impl MatrixWindow {
                 cx.notify();
             }))
             .child(gpui::canvas(|_, _, _| (), move |bounds, _, window, _| {
+                window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, window, cx| {
+                    if phase == gpui::DispatchPhase::Capture { move_listener(event, window, cx); }
+                });
                 paint_bounds.set(bounds);
                 let viewport = f32::from(paint_scroll.bounds().size.width);
                 let maximum = f32::from(paint_scroll.max_offset().x).max(0.);

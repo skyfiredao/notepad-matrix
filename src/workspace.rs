@@ -1181,7 +1181,7 @@ impl Workspace {
     pub fn mark_deleted_file(&mut self,id: BufferId) {
         if let Some(buffer) = self.buffers.iter_mut().find(|buffer| buffer.id() == id) {
             if let Some(file) = &mut buffer.disk_file { file.mark_deleted(); }
-            buffer.editor.document().set_buffer_dirty(true);
+            buffer.editor.document().mark_unsynchronized();
             let user_read_only = buffer.user_read_only;
             buffer.set_user_read_only(user_read_only);
         }

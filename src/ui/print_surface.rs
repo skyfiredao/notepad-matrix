@@ -250,7 +250,29 @@ impl PrintState {
                 *self.pending.borrow_mut() = Some(PrintPending { geometry, result, cancelled });
             }
             let limit = NSDate::dateWithTimeIntervalSinceNow(0.01);
-            if !run_loop.runMode_beforeDate(&mode, &limit) { std::thread::yield_now(); }
+            if !run_loop.runMode_beforeDate(&mode, &limit) {
+                let waited = {
+                    let pending = self.pending.borrow();
+                    pending
+                        .as_ref()
+                        .filter(|pending| pending.geometry == geometry)
+                        .map(|pending| {
+                            pending
+                                .result
+                                .recv_timeout(std::time::Duration::from_millis(10))
+                        })
+                };
+                if let Some(Ok(result)) = waited {
+                    self.pending.borrow_mut().take();
+                    let layout = result?;
+                    *self.layout.borrow_mut() = Some(layout.clone());
+                    self.layout_error.borrow_mut().take();
+                    return Ok(layout);
+                } else if let Some(Err(mpsc::RecvTimeoutError::Disconnected)) = waited {
+                    self.pending.borrow_mut().take();
+                    return Err(io::Error::other("print pagination worker stopped"));
+                }
+            }
         }
     }
 

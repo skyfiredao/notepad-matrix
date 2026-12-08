@@ -607,6 +607,10 @@ impl MatrixWindow {
                 .is_multiple_of(2)
     }
 
+    pub(super) fn pause_appearance_caret(&mut self) {
+        self.preferences.appearance.blink_task = None;
+    }
+
     pub(super) fn restart_appearance_caret(
         &mut self,
         period: i64,
@@ -615,7 +619,11 @@ impl MatrixWindow {
     ) {
         self.preferences.appearance.caret_epoch = std::time::Instant::now();
         self.preferences.appearance.blink_task = None;
-        if period <= 0 {
+        if period <= 0
+            || !window.is_window_active()
+            || !self.editor_focus.is_focused(window)
+            || self.pref_int("Caret.width", 2) <= 0
+        {
             return;
         }
         let executor = cx.background_executor().clone();
@@ -625,13 +633,21 @@ impl MatrixWindow {
                     executor
                         .timer(std::time::Duration::from_millis(period as u64))
                         .await;
-                    if view.update_in(cx, |view, window, cx| {
-                        if !view.matrix_active() && !matrix_surface::locked()
-                            && window.is_visible() && window.is_window_active() && view.editor_focus.is_focused(window)
-                            && view.pref_int("Caret.width", 2) > 0 {
+                    let keep = view.update_in(cx, |view, window, cx| {
+                        if !window.is_visible()
+                            || !window.is_window_active()
+                            || !view.editor_focus.is_focused(window)
+                            || view.pref_int("Caret.width", 2) <= 0
+                        {
+                            view.preferences.appearance.blink_task = None;
+                            return false;
+                        }
+                        if !view.matrix_active() && !matrix_surface::locked() {
                             view.editor_chrome.repaint_caret(cx);
                         }
-                    }).is_err() {
+                        true
+                    });
+                    if !matches!(keep, Ok(true)) {
                         break;
                     }
                 }
@@ -1249,7 +1265,7 @@ impl MatrixWindow {
             ),
             group(crate::localization::current_preference_control(7165).unwrap_or("Dialog Font (Need to restart Notepad Matrix)"), 12., 162., 436., 36.),
             label_right(crate::localization::current_preference_control(7166).unwrap_or("Size:"), 18., 176., 27.),
-            self.appearance_choice("DialogFont.size", dialog_font::SIZES.into_iter().map(|size| (size.into(), size.to_string())).collect(), 8.into(), true, 51., 174., 35., cx),
+            self.appearance_choice("DialogFont.size", dialog_font::SIZES.into_iter().map(|size| (size.into(), size.to_string())).collect(), 9.into(), true, 51., 174., 35., cx),
             label_right(crate::localization::current_preference_control(7168).unwrap_or("Name:"), 110., 176., 45.),
             self.appearance_choice("DialogFont.fontName", fonts.into_iter().map(|name| (name.clone().into(), name)).collect(), dialog_font::system_font_family().into(), true, 159., 174., 281., cx),
         ]

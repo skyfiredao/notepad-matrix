@@ -733,9 +733,9 @@ impl MatrixWindow {
 
     pub(super) fn apply_preferences(&mut self, settings: &Value, window: &mut Window, cx: &mut Context<Self>) {
         self.preferences.settings = settings.clone();
-        self.menu_font_family.borrow_mut().take();
-        self.menu_root_reveal = None;
-        self.menu_right_shortcuts_hidden |= self.pref_bool("MISC.hideMenuRightShortcuts", false);
+        self.menu_ui.font_family.borrow_mut().take();
+        self.menu_ui.root_reveal = None;
+        self.menu_ui.right_shortcuts_hidden |= self.pref_bool("MISC.hideMenuRightShortcuts", false);
         self.status_visible = settings["statusbar_visible"].as_bool().unwrap_or(true);
         self.mute_sounds = settings["muteSounds"].as_bool().unwrap_or(false);
         self.save_all_confirm = settings["save_all_confirm"].as_bool().unwrap_or(true);

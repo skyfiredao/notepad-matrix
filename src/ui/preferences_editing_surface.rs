@@ -553,7 +553,18 @@ impl MatrixWindow {
             Page::Printing => self.edit_printing(window, cx),
             _ => Vec::new(),
         };
+        let move_listener = cx.listener(|view, event: &gpui::MouseMoveEvent, _, cx| {
+            if view.preferences.editing.list_scroll_grab.is_some() {
+                view.edit_list_scroll_move(event, cx);
+                cx.stop_propagation();
+            }
+        });
         div().relative().w(horizontal_px(805.)).h(px(358.75)).children(children)
+            .child(gpui::canvas(|_, _, _| (), move |_, _, window, _| {
+                window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, window, cx| {
+                    if phase == gpui::DispatchPhase::Capture { move_listener(event, window, cx); }
+                });
+            }).absolute().size_0())
             .on_mouse_move(cx.listener(|view, event, _, cx| view.edit_list_scroll_move(event, cx)))
             .on_mouse_up(MouseButton::Left, cx.listener(|view, _, _, _| { view.preferences.editing.list_scroll_grab = None; }))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|view, _, _, _| { view.preferences.editing.list_scroll_grab = None; }))
@@ -721,7 +732,7 @@ impl MatrixWindow {
     }
 
     fn edit_completion(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let action = self.pref_int("auto-completion.autoCAction", 3);
+        let action = self.pref_int("auto-completion.autoCAction", 0);
         let enabled = action != 0;
         let words = action == 2 || action == 3;
         let mut controls = vec![group("自动补全", 8., 4., 444., 108.), group("自动插入成对符号", 8., 118., 328., 80.)];
@@ -746,10 +757,10 @@ impl MatrixWindow {
                 }
             })).into_any_element());
         for (id, text, value, y) in [("pref-completion-functions", "函数自动补全", 1, 36.), ("pref-completion-words", "单词自动补全", 2, 52.), ("pref-completion-both", "函数与单词", 3, 68.)] {
-            controls.push(self.edit_radio(id, text, "auto-completion.autoCAction", 3.into(), value.into(), enabled, 32., y, 238., cx));
+            controls.push(self.edit_radio(id, text, "auto-completion.autoCAction", 0.into(), value.into(), enabled, 32., y, 238., cx));
         }
         controls.push(self.edit_check("pref-completion-brief", "使用简洁版自动补全列表", "auto-completion.autoCBrief", false, false, enabled, 20., 84., 250., cx));
-        controls.push(self.edit_check("pref-completion-parameters", "输入时提示函数参数", "auto-completion.funcParams", true, false, true, 20., 100., 250., cx));
+        controls.push(self.edit_check("pref-completion-parameters", "输入时提示函数参数", "auto-completion.funcParams", false, false, true, 20., 100., 250., cx));
         controls.push(label_right(crate::localization::current_preference_control(6811).unwrap_or("From"), 284., 18., 40.));
         controls.push(label_center(&self.pref_int("auto-completion.triggerFromNbChar", 1).to_string(), 330., 18., 12.));
         controls.push(label(crate::localization::current_preference_control(6813).unwrap_or("th character"), 348., 18., 92.));

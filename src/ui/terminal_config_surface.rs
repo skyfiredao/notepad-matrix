@@ -966,8 +966,18 @@ impl MatrixWindow {
                     cx.stop_propagation();
                     cx.notify();
                 }))
-                .child(gpui::canvas(|_, _, _| (), move |bounds, _, window, _| {
-                    paint_bounds.set(bounds);
+                .child({
+                    let move_listener = cx.listener(|view, event: &gpui::MouseMoveEvent, _, cx| {
+                        if view.terminal_config.scroll_grab.get().is_some() {
+                            view.move_terminal_profile_scrollbar(event, cx);
+                            cx.stop_propagation();
+                        }
+                    });
+                    gpui::canvas(|_, _, _| (), move |bounds, _, window, _| {
+                        window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, window, cx| {
+                            if phase == gpui::DispatchPhase::Capture { move_listener(event, window, cx); }
+                        });
+                        paint_bounds.set(bounds);
                     let length = dialog_font::logical(bounds.size.height);
                     let viewport = dialog_font::logical(paint_scroll.bounds().size.height);
                     let maximum = dialog_font::logical(paint_scroll.max_offset().y).max(0.);
@@ -979,7 +989,8 @@ impl MatrixWindow {
                         let bounds = gpui::Bounds::new(gpui::point(bounds.left() + px(2.), bounds.top() + px(top)), size(px(13.), px(thumb)));
                         window.paint_quad(gpui::fill(bounds, rgb(if dark { 0x666666 } else { 0xcdcdcd })));
                     }
-                }).size_full())
+                }).size_full()
+                })
                 .child(div().absolute().top(px(0.)).w_full().h(px(17.)).text_center().child("⌃"))
                 .child(div().absolute().bottom(px(0.)).w_full().h(px(17.)).text_center().child("⌄")),
             self.terminal_config.scroll.clone()).into_any_element()

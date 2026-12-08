@@ -78,7 +78,7 @@ const ENGLISH_MENU_NAMES: &str = include_str!("../assets/contextMenu-menuNames.x
 
 macro_rules! sources {
     ($($filename:literal),* $(,)?) => {
-        const SOURCES: &[(&str, &str)] = &[$(($filename, include_str!(concat!("../assets/nativeLang/", $filename)))),*];
+        const SOURCES: &[(&str, &[u8])] = &[$(($filename, include_bytes!(concat!(env!("OUT_DIR"), "/nativeLang/", $filename, ".deflate")))),*];
     };
 }
 
@@ -183,11 +183,39 @@ sources![
 pub(crate) struct Language {
     pub filename: &'static str,
     pub name: &'static str,
-    xml: &'static str,
+    xml_deflate: &'static [u8],
+    xml: OnceLock<Result<String, String>>,
     translation: OnceLock<Result<Translation, String>>,
 }
 
-#[derive(Default)]
+impl Language {
+    fn xml_text(&self) -> Result<&str, String> {
+        self.xml
+            .get_or_init(|| {
+                let mut text = String::new();
+                std::io::Read::read_to_string(
+                    &mut flate2::bufread::DeflateDecoder::new(self.xml_deflate),
+                    &mut text,
+                )
+                .map_err(|error| error.to_string())?;
+                Ok(text)
+            })
+            .as_deref()
+            .map_err(Clone::clone)
+    }
+
+    fn parsed_translation(&self) -> Result<&Translation, String> {
+        self.translation
+            .get_or_init(|| {
+                let xml = self.xml_text()?;
+                Translation::parse(xml)
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+}
+
+#[derive(Default, PartialEq, Eq)]
 struct Dialog {
     name: Option<String>,
     title: Option<String>,
@@ -197,6 +225,7 @@ struct Dialog {
     combos: BTreeMap<u32, Vec<String>>,
 }
 
+#[derive(PartialEq, Eq)]
 struct Translation {
     dialogs: BTreeMap<String, Dialog>,
     commands: BTreeMap<u32, String>,
@@ -244,7 +273,28 @@ pub(crate) fn load_private(store: &crate::config::ConfigStore) -> io::Result<Opt
         .and_then(canonical_filename).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Native-Langue filename is unknown"))?;
     let parsed = Translation::from_document(&document).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let mut private = PRIVATE_LANGUAGE.lock().map_err(|error| io::Error::other(error.to_string()))?;
-    *private = Some((filename.to_owned(), Box::leak(Box::new(parsed))));
+    if let Ok(catalog) = catalog_translation(filename)
+        && *catalog == parsed
+    {
+        *private = Some((filename.to_owned(), catalog));
+        return Ok(Some(filename));
+    }
+    if let Some((existing_name, existing_translation)) = private.as_ref()
+        && existing_name == filename
+        && **existing_translation == parsed
+    {
+        return Ok(Some(filename));
+    }
+    static CUSTOM_CACHE: Mutex<Vec<&'static Translation>> = Mutex::new(Vec::new());
+    let mut cache = CUSTOM_CACHE.lock().map_err(|error| io::Error::other(error.to_string()))?;
+    let stored = if let Some(&cached) = cache.iter().find(|&&entry| *entry == parsed) {
+        cached
+    } else {
+        let leaked: &'static Translation = Box::leak(Box::new(parsed));
+        cache.push(leaked);
+        leaked
+    };
+    *private = Some((filename.to_owned(), stored));
     Ok(Some(filename))
 }
 
@@ -252,8 +302,8 @@ pub(crate) fn select_private(store: &crate::config::ConfigStore, filename: &str)
     let filename = validate(filename).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     let language = languages().iter().find(|language| language.filename == filename)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Interface language is unavailable"))?;
-    let parsed = language.translation.get_or_init(|| Translation::parse(language.xml)).as_ref()
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.clone()))?;
+    let parsed = language.parsed_translation()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let mut private = PRIVATE_LANGUAGE.lock().map_err(|error| io::Error::other(error.to_string()))?;
     if private.as_ref().is_some_and(|(selected, _)| selected == filename) { return Ok(()); }
     let path = store.root().join("nativeLang.xml");
@@ -272,8 +322,9 @@ pub(crate) fn select_private(store: &crate::config::ConfigStore, filename: &str)
         }
     } else {
         use std::io::Write;
+        let xml = language.xml_text().map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         let mut temporary = tempfile::NamedTempFile::new_in(store.root())?;
-        temporary.write_all(language.xml.as_bytes())?;
+        temporary.write_all(xml.as_bytes())?;
         temporary.as_file().sync_all()?;
         temporary.persist(path).map_err(|error| error.error)?;
     }
@@ -286,7 +337,7 @@ pub(crate) fn languages() -> &'static [Language] {
     LANGUAGES.get_or_init(|| {
         SOURCES
             .iter()
-            .filter_map(|(filename, xml)| {
+            .filter_map(|(filename, xml_deflate)| {
                 let name = DEFINITIONS.lines().find_map(|line| {
                     let (source_filename, name) = line.split_once('\t')?;
                     (source_filename == *filename).then_some(name)
@@ -294,7 +345,8 @@ pub(crate) fn languages() -> &'static [Language] {
                 Some(Language {
                     filename,
                     name,
-                    xml,
+                    xml_deflate,
+                    xml: OnceLock::new(),
                     translation: OnceLock::new(),
                 })
             })
@@ -337,11 +389,7 @@ fn catalog_translation(filename: &str) -> Result<&'static Translation, String> {
         .iter()
         .find(|language| language.filename == filename)
         .ok_or_else(|| format!("Interface language is unavailable: {filename}"))?;
-    language
-        .translation
-        .get_or_init(|| Translation::parse(language.xml))
-        .as_ref()
-        .map_err(Clone::clone)
+    language.parsed_translation()
 }
 
 fn translated<T>(filename: &str, get: impl Fn(&'static Translation) -> Option<T>) -> Option<T> {

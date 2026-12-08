@@ -184,17 +184,28 @@ impl MatrixWindow {
                 cx.notify();
                 cx.stop_propagation();
             }))
-            .child(gpui::canvas(|_,_,_| (),move |bounds,_,window,_| {
-                window.paint_quad(gpui::fill(bounds,rgb(palette.control_background(false))));
-                let viewport = dialog_font::logical(paint_scroll.bounds().size.height);
-                let maximum = dialog_font::logical(paint_scroll.max_offset().y).max(0.);
-                let thumb_height = (height * viewport / (viewport + maximum).max(1.)).max(18.).min(height);
-                let travel = height - thumb_height;
-                let offset = (-dialog_font::logical(paint_scroll.offset().y)).clamp(0.,maximum);
-                let top = if maximum > 0. { offset / maximum * travel } else { 0. };
-                let thumb = gpui::Bounds::new(gpui::point(bounds.left() + horizontal_px(2.),bounds.top() + px(top)),gpui::size(horizontal_px(8.),px(thumb_height)));
-                window.paint_quad(gpui::fill(thumb,rgb(palette.disabled_text)));
-            }).size_full())).into_any_element()
+            .child({
+                let move_listener = cx.listener(move |view, event: &gpui::MouseMoveEvent, _, cx| {
+                    if view.preferences.files.association_scroll_grab[index].get().is_some() {
+                        view.preferences_association_scroll_move(event, cx);
+                        cx.stop_propagation();
+                    }
+                });
+                gpui::canvas(|_,_,_| (),move |bounds,_,window,_| {
+                    window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, window, cx| {
+                        if phase == gpui::DispatchPhase::Capture { move_listener(event, window, cx); }
+                    });
+                    window.paint_quad(gpui::fill(bounds,rgb(palette.control_background(false))));
+                    let viewport = dialog_font::logical(paint_scroll.bounds().size.height);
+                    let maximum = dialog_font::logical(paint_scroll.max_offset().y).max(0.);
+                    let thumb_height = (height * viewport / (viewport + maximum).max(1.)).max(18.).min(height);
+                    let travel = height - thumb_height;
+                    let offset = (-dialog_font::logical(paint_scroll.offset().y)).clamp(0.,maximum);
+                    let top = if maximum > 0. { offset / maximum * travel } else { 0. };
+                    let thumb = gpui::Bounds::new(gpui::point(bounds.left() + horizontal_px(2.),bounds.top() + px(top)),gpui::size(horizontal_px(8.),px(thumb_height)));
+                    window.paint_quad(gpui::fill(thumb,rgb(palette.disabled_text)));
+                }).size_full()
+            })).into_any_element()
     }
 
     fn preferences_association_scroll_move(&mut self,event: &gpui::MouseMoveEvent,cx: &mut Context<Self>) {
@@ -609,6 +620,8 @@ pub(super) struct State {
     detection_silent: Option<bool>,
     detection_end: Option<bool>,
     pub(super) recovery_task: Option<gpui::Task<()>>,
+    pub(super) persisted_recent_files: Option<(serde_json::Value, usize)>,
+    pub(super) persisted_panel_state: Option<serde_json::Value>,
     recovery_options: Option<crate::recovery::RecoveryOptions>,
     pub(super) placeholder_decision_pending: bool,
     pub(super) loaded_session_path: Option<PathBuf>,
@@ -658,6 +671,8 @@ impl State {
             detection_silent: None,
             detection_end: None,
             recovery_task: None,
+            persisted_recent_files: None,
+            persisted_panel_state: None,
             recovery_options: None,
             placeholder_decision_pending: false,
             loaded_session_path: None,
@@ -1325,114 +1340,58 @@ fn unsigned_dialog_integer(value: &str) -> i64 {
 }
 
 struct NativeUriField {
-    scroll: objc2::rc::Retained<objc2::runtime::AnyObject>,
-    text: objc2::rc::Retained<objc2::runtime::AnyObject>,
+    view: native_text_view::NativeTextView,
 }
 
 impl NativeUriField {
     fn new(value: &str) -> io::Result<Self> {
-        use objc2::{class,msg_send};
-        use objc2::rc::{Allocated,Retained};
-        use objc2::runtime::AnyObject;
-        use objc2_foundation::{NSPoint,NSRect,NSSize,NSString};
-        unsafe {
-            let frame = NSRect::new(NSPoint::new(0.,0.),NSSize::new(dialog_font::native_length(f64::from(horizontal(714.))),dialog_font::native_length(122.5)));
-            let scroll: Allocated<AnyObject> = msg_send![class!(NSScrollView), alloc];
-            if Allocated::as_ptr(&scroll).is_null() { return Err(io::Error::other("macOS could not allocate the URI scroll view")); }
-            let scroll: Option<Retained<AnyObject>> = msg_send![scroll, initWithFrame: frame];
-            let scroll = scroll.ok_or_else(|| io::Error::other("macOS could not initialize the URI scroll view"))?;
-            let text: Allocated<AnyObject> = msg_send![class!(NSTextView), alloc];
-            if Allocated::as_ptr(&text).is_null() { return Err(io::Error::other("macOS could not allocate the URI text view")); }
-            let text: Option<Retained<AnyObject>> = msg_send![text, initWithFrame: frame];
-            let text = text.ok_or_else(|| io::Error::other("macOS could not initialize the URI text view"))?;
-            let _: () = msg_send![&*text, setRichText: false];
-            let _: () = msg_send![&*text, setAllowsUndo: true];
-            let _: () = msg_send![&*text, setAutomaticQuoteSubstitutionEnabled: false];
-            let _: () = msg_send![&*text, setAutomaticDashSubstitutionEnabled: false];
-            let _: () = msg_send![&*text, setAutomaticSpellingCorrectionEnabled: false];
-            let _: () = msg_send![&*text, setHorizontallyResizable: false];
-            let _: () = msg_send![&*text, setVerticallyResizable: true];
-            let _: () = msg_send![&*text, setMinSize: NSSize::new(0.,dialog_font::native_length(122.5))];
-            let _: () = msg_send![&*text, setMaxSize: NSSize::new(dialog_font::native_length(f64::from(horizontal(714.))),f64::MAX)];
-            let _: () = msg_send![&*text, setTextContainerInset: NSSize::new(dialog_font::native_length(f64::from(horizontal(3.))),dialog_font::native_length(2.))];
-            let container: *mut AnyObject = msg_send![&*text, textContainer];
-            let _: () = msg_send![container, setWidthTracksTextView: true];
-            let _: () = msg_send![container, setContainerSize: NSSize::new(dialog_font::native_length(f64::from(horizontal(714.))),f64::MAX)];
-            let font = dialog_font::native_font();
-            let _: () = msg_send![&*text, setFont: &*font];
-            let _: () = msg_send![&*text, setAccessibilityLabel: &*NSString::from_str("自定义 URI 格式")];
-            let _: () = msg_send![&*text, setString: &*NSString::from_str(value)];
-            let _: () = msg_send![&*scroll, setBorderType: 0usize];
-            let _: () = msg_send![&*scroll, setHasVerticalScroller: true];
-            let _: () = msg_send![&*scroll, setHasHorizontalScroller: false];
-            let _: () = msg_send![&*scroll, setAutohidesScrollers: false];
-            let _: () = msg_send![&*scroll, setDocumentView: &*text];
-            Ok(Self { scroll,text })
-        }
+        let view = native_text_view::NativeTextView::new(
+            native_text_view::NativeTextViewOptions {
+                width: dialog_font::native_length(f64::from(horizontal(714.))),
+                height: dialog_font::native_length(122.5),
+                inset_x: dialog_font::native_length(f64::from(horizontal(3.))),
+                inset_y: dialog_font::native_length(2.),
+                editable: true,
+                selectable: true,
+                scroller_style: None,
+                accessibility_label: Some("Customized URI schemes:"),
+            },
+            value,
+        )?;
+        Ok(Self { view })
     }
 
     fn value(&self) -> Option<String> {
-        use objc2::msg_send;
-        use objc2_foundation::NSString;
-        unsafe {
-            let marked: objc2::runtime::Bool = msg_send![&*self.text, hasMarkedText];
-            if marked.as_bool() { return None; }
-            let value: *const NSString = msg_send![&*self.text, string];
-            value.as_ref().map(ToString::to_string)
-        }
+        self.view.value()
     }
 
-    fn set_value(&self,value: &str) {
-        use objc2::msg_send;
-        unsafe { let _: () = msg_send![&*self.text, setString: &*objc2_foundation::NSString::from_str(value)]; }
+    fn set_value(&self, value: &str) {
+        self.view.set_value(value);
     }
 
-    fn set_enabled(&self,enabled: bool,palette: RenderPalette) {
-        use objc2::{class,msg_send};
-        use objc2::runtime::AnyObject;
-        unsafe {
-            let label = crate::localization::current_preference_control(6264).unwrap_or("Customized URI schemes:");
-            let _: () = msg_send![&*self.text, setAccessibilityLabel: &*objc2_foundation::NSString::from_str(label)];
-            let _: () = msg_send![&*self.text, setAlignment: if crate::localization::current_preference_rtl() { 1usize } else { 0usize }];
-            let _: () = msg_send![&*self.text, setEditable: enabled];
-            let _: () = msg_send![&*self.text, setSelectable: enabled];
-            let colour = |value: u32| -> *mut AnyObject { msg_send![class!(NSColor), colorWithSRGBRed: f64::from((value >> 16) & 255) / 255., green: f64::from((value >> 8) & 255) / 255., blue: f64::from(value & 255) / 255., alpha: 1f64] };
-            let foreground = colour(palette.control_text(enabled));
-            let background = colour(if enabled { palette.background } else { palette.pure_background });
-            let appearance_name = objc2_foundation::NSString::from_str(if palette.dark { "NSAppearanceNameDarkAqua" } else { "NSAppearanceNameAqua" });
-            let appearance: *mut AnyObject = msg_send![class!(NSAppearance), appearanceNamed: &*appearance_name];
-            let _: () = msg_send![&*self.scroll, setAppearance: appearance];
-            let _: () = msg_send![&*self.scroll, setBackgroundColor: background];
-            let _: () = msg_send![&*self.text, setTextColor: foreground];
-            let _: () = msg_send![&*self.text, setInsertionPointColor: foreground];
-            let _: () = msg_send![&*self.text, setBackgroundColor: background];
-        }
+    fn set_enabled(&self, enabled: bool, palette: RenderPalette) {
+        let label = crate::localization::current_preference_control(6264)
+            .unwrap_or("Customized URI schemes:");
+        self.view.set_accessibility_label(label);
+        self.view.set_editable(enabled, enabled);
+        self.view.sync_style(native_text_view::NativeTextViewStyle {
+            foreground: palette.control_text(enabled),
+            background: if enabled {
+                palette.background
+            } else {
+                palette.pure_background
+            },
+            selection: None,
+            appearance_dark: Some(palette.dark),
+            scroller_knob: None,
+            sync_clip_background: false,
+            rtl: crate::localization::current_preference_rtl(),
+        });
     }
 
     fn element(&self) -> AnyElement {
-        use objc2::msg_send;
-        use objc2::runtime::AnyObject;
-        use objc2_foundation::{NSPoint,NSRect,NSSize};
-        let scroll = self.scroll.clone();
-        gpui::canvas(|_,_,_| (),move |bounds,_,window,_| {
-            if let Ok(handle) = HasWindowHandle::window_handle(window) && let RawWindowHandle::AppKit(handle) = handle.as_raw() {
-                let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
-                let top = f64::from(f32::from(bounds.top()));
-                let height = f64::from(f32::from(bounds.size.height));
-                let y = if view.isFlipped() { top } else { view.bounds().size.height - top - height };
-                let frame = NSRect::new(NSPoint::new(f64::from(f32::from(bounds.left())),y),NSSize::new(f64::from(f32::from(bounds.size.width)),height));
-                unsafe {
-                    let _: () = msg_send![&*scroll, setFrame: frame];
-                    let parent: *mut AnyObject = msg_send![&*scroll, superview];
-                    if parent != (view as *const NSView).cast_mut().cast::<AnyObject>() { let _: () = msg_send![view, addSubview: &*scroll]; }
-                }
-            }
-        }).size_full().into_any_element()
+        self.view.canvas_element(None)
     }
-}
-
-impl Drop for NativeUriField {
-    fn drop(&mut self) { use objc2::msg_send; unsafe { let _: () = msg_send![&*self.scroll, removeFromSuperview]; } }
 }
 
 impl MatrixWindow {

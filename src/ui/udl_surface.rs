@@ -4,8 +4,7 @@ use crate::localization::{Text, localized_string};
 use crate::udl_controls::{self, Control, Kind, Page};
 use crate::udl_registry::{SaveReceipt, UdlRegistry};
 use std::collections::{BTreeMap, VecDeque};
-#[path = "../udl_association.rs"]
-mod associations;
+use crate::udl_association as associations;
 #[path = "udl_localization.rs"]
 mod localization;
 #[path = "udl_field.rs"]

@@ -1,4 +1,5 @@
 use super::*;
+use futures::StreamExt;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
@@ -9,7 +10,43 @@ pub(super) struct NativeOpenPaths {
     pub during_launch: bool,
 }
 
-pub(super) type NativePaths = Arc<Mutex<VecDeque<NativeOpenPaths>>>;
+#[derive(Default)]
+struct NativePathQueue {
+    items: VecDeque<NativeOpenPaths>,
+    waker: Option<futures::channel::mpsc::UnboundedSender<LaunchEvent>>,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct NativePaths(Arc<Mutex<NativePathQueue>>);
+
+enum LaunchEvent {
+    Socket(io::Result<crate::launch::LaunchRequest>),
+    Native,
+}
+
+impl NativePaths {
+    pub(super) fn push(&self, request: NativeOpenPaths) {
+        let mut guard = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.items.push_back(request);
+        if let Some(waker) = &guard.waker {
+            let _ = waker.unbounded_send(LaunchEvent::Native);
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).items.is_empty()
+    }
+
+    fn drain(&self) -> Vec<NativeOpenPaths> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).items.drain(..).collect()
+    }
+
+    fn register_waker(&self, tx: futures::channel::mpsc::UnboundedSender<LaunchEvent>) -> bool {
+        let mut guard = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.waker = Some(tx);
+        !guard.items.is_empty()
+    }
+}
 
 pub(super) fn take_native_handoff(path: &Path) -> io::Result<Option<crate::launch::LaunchOptions>> {
     if path.file_name().is_none_or(|name| name != "notepad-matrix-launch.json") { return Ok(None); }
@@ -43,7 +80,8 @@ pub(super) fn take_startup_handoff(native_paths: &NativePaths, launch: &mut crat
         *launch = options;
         return Ok(true);
     }
-    let mut requests = native_paths.lock().map_err(|_| io::Error::other("native launch queue is unavailable"))?;
+    let mut guard = native_paths.0.lock().map_err(|_| io::Error::other("native launch queue is unavailable"))?;
+    let requests = &mut guard.items;
     let errors = requests.iter().filter(|request| request.during_launch).flat_map(|request| request.errors.iter().cloned()).collect::<Vec<_>>();
     if !errors.is_empty() { return Err(io::Error::new(io::ErrorKind::InvalidInput, errors.join("; "))); }
     let count = requests.iter().map(|request| request.launches.len()).sum::<usize>();
@@ -69,19 +107,65 @@ impl MatrixWindow {
         cx: &mut Context<Self>,
     ) {
         let foreground = cx.background_executor().clone();
+        let (tx, mut rx) = futures::channel::mpsc::unbounded::<LaunchEvent>();
+        if native_paths.register_waker(tx.clone()) {
+            let _ = tx.unbounded_send(LaunchEvent::Native);
+        }
+        if let Some(server_ref) = &server {
+            match server_ref.clone_blocking_listener() {
+                Ok(listener) => {
+                    let socket_tx = tx.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("instance-server".into())
+                        .spawn(move || {
+                            loop {
+                                match listener.accept() {
+                                    Ok((stream, _)) => {
+                                        let read = crate::launch::PendingLaunch::from_stream(stream).read();
+                                        if socket_tx.unbounded_send(LaunchEvent::Socket(read)).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                                    Err(error) => {
+                                        if socket_tx.unbounded_send(LaunchEvent::Socket(Err(error))).is_err() {
+                                            break;
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        });
+                }
+                Err(error) => {
+                    let _ = tx.unbounded_send(LaunchEvent::Socket(Err(error)));
+                }
+            }
+        }
         self.launch_receiver = Some(cx.spawn_in(window, async move |view, cx| {
+            let _server = server;
             let mut requests = VecDeque::<(crate::launch::LaunchOptions, Option<bool>)>::new();
             loop {
-                foreground.timer(std::time::Duration::from_millis(50)).await;
-                let received = match &server {
-                    Some(server) => match server.accept() {
-                        Ok(Some(request)) => Some(foreground.spawn(async move { request.read() }).await),
-                        Ok(None) => None,
-                        Err(error) => Some(Err(error)),
-                    },
-                    None => None,
+                let received = if requests.is_empty() {
+                    match rx.next().await {
+                        Some(LaunchEvent::Socket(result)) => Some(result),
+                        Some(LaunchEvent::Native) => None,
+                        None => break,
+                    }
+                } else {
+                    match futures::future::select(
+                        rx.next(),
+                        Box::pin(foreground.timer(std::time::Duration::from_millis(50))),
+                    )
+                    .await
+                    {
+                        futures::future::Either::Left((Some(LaunchEvent::Socket(result)), _)) => Some(result),
+                        futures::future::Either::Left((Some(LaunchEvent::Native), _)) => None,
+                        futures::future::Either::Left((None, _)) => break,
+                        futures::future::Either::Right(_) => None,
+                    }
                 };
-                let paths: Vec<_> = native_paths.lock().unwrap_or_else(std::sync::PoisonError::into_inner).drain(..).collect();
+                let paths = native_paths.drain();
                 let keep = view.update_in(cx, |view, window, cx| {
                     if let Some(received) = received {
                         match received {

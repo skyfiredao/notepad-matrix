@@ -68,7 +68,7 @@ impl MatrixWindow {
         if builtin
             && matches!(
                 self.workspace.active().language(),
-                crate::syntax::Language::Builtin(_)
+                crate::syntax::Language::Builtin(_) | crate::syntax::Language::Json
             )
         {
             self.udl.syntax_cache = None;

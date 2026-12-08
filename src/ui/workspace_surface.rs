@@ -323,8 +323,8 @@ impl MatrixWindow {
                 cx,
             );
             if self.menu_bar.mode() == MenuMode::Open {
-                self.menu_anchor = Some(window.mouse_position());
-                self.menu_submenu_only = true;
+                self.menu_ui.anchor = Some(window.mouse_position());
+                self.menu_ui.submenu_only = true;
                 cx.notify();
             }
         } else if pane != drag.pane {
@@ -1110,22 +1110,20 @@ impl MatrixWindow {
             .when(!classic_frame, |tabs| tabs.bg(rgb(background)))
             .text_size(tab_text_size)
             .children(pinned_tabs);
+        let has_scrollable = !scrollable_tabs.is_empty();
         let tabs = tabs.children(scrollable_tabs).into_any_element();
         let overflowing = self.tab_overflow[pane as usize];
         let observed_scroll = self.tab_scroll.clone();
         let owner = cx.entity();
         let row = div()
             .when(!vertical && !multiline, |row| {
-                row.on_children_prepainted(move |children, window, _| {
-                    let width = children.get(1).map_or(px(0.), |bounds| bounds.size.width)
-                        + if overflowing {
-                            px(2. * TAB_SCROLL_ARROW_SIZE)
+                row.on_children_prepainted(move |_, window, _| {
+                    let overflow = has_scrollable
+                        && if overflowing {
+                            observed_scroll.max_offset().x > px(2. * TAB_SCROLL_ARROW_SIZE)
                         } else {
-                            px(0.)
+                            observed_scroll.max_offset().x > px(0.5)
                         };
-                    let overflow = observed_scroll.bounds().size.width
-                        + observed_scroll.max_offset().x
-                        > width;
                     if overflow != overflowing {
                         let owner = owner.clone();
                         window.on_next_frame(move |_, cx| {

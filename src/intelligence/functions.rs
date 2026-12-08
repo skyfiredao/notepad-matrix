@@ -31,8 +31,10 @@ pub(crate) fn matches(
 ) -> Result<Vec<Range<usize>>, IntelligenceError> {
     let mut result = Vec::new();
     let mut start = bounds.start;
+    let slice = &text[..bounds.end];
+    let bytes = crate::byte_buffer::ByteBuffer::from_bytes(slice.as_bytes());
     while start <= bounds.end {
-        let Some(range) = pattern.find(&text[..bounds.end], start)? else {
+        let Some(range) = pattern.find_in_buffer(&bytes, slice, start)? else {
             break;
         };
         if range.end > bounds.end {

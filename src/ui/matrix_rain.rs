@@ -11,6 +11,7 @@ use gpui::{
 
 const MAX_COLUMNS: usize = 256;
 const MAX_ROWS: usize = 128;
+const FRAME_INTERVAL: Duration = Duration::from_millis(66);
 const ALPHABET: &[char] = &[
     '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
     'A', 'B', 'C', 'D', 'E', 'F', 'H', 'I', 'J', 'K', 'L', 'M',
@@ -34,8 +35,8 @@ impl Rain {
                 random: VisualRandom(0x4d41_5452),
                 streams: Vec::new(),
                 rows: Vec::new(),
-                glyphs: vec![None; ALPHABET.len() * 3],
-                blank: None,
+                glyphs: vec![None; ALPHABET.len()],
+                baseline_metrics: None,
                 columns: 0,
                 scale: 1.,
                 last_tick: None,
@@ -60,9 +61,9 @@ impl Rain {
 struct State {
     random: VisualRandom,
     streams: Vec<[Stream; 2]>,
-    rows: Vec<CachedRow>,
+    rows: Vec<Vec<Cell>>,
     glyphs: Vec<Option<ShapedLine>>,
-    blank: Option<ShapedLine>,
+    baseline_metrics: Option<(Pixels, Pixels)>,
     columns: usize,
     scale: f32,
     last_tick: Option<Instant>,
@@ -117,11 +118,6 @@ impl Cell {
     const EMPTY: Self = Self { glyph: 0, tone: 0 };
 }
 
-struct CachedRow {
-    cells: Vec<Cell>,
-    dirty: bool,
-}
-
 struct VisualRandom(u32);
 
 impl VisualRandom {
@@ -138,7 +134,7 @@ impl VisualRandom {
 }
 
 impl State {
-    fn resize(&mut self, bounds: Bounds<Pixels>) -> bool {
+    fn resize(&mut self, bounds: Bounds<Pixels>) {
         let width = f32::from(bounds.size.width);
         let height = f32::from(bounds.size.height);
         let scale = (width / (MAX_COLUMNS as f32 * 8.))
@@ -148,8 +144,9 @@ impl State {
         let rows = ((height / (16. * scale)).ceil() as usize).clamp(1, MAX_ROWS);
         let resized = columns != self.columns || rows != self.rows.len();
         if resized {
+            let pairs = columns.div_ceil(2);
             self.columns = columns;
-            self.streams = (0..columns.div_ceil(2))
+            self.streams = (0..pairs)
                 .map(|_| std::array::from_fn(|_| {
                     let mut stream = Stream::new(rows, &mut self.random);
                     stream.head = self.random.below(rows + stream.length) as f32
@@ -157,76 +154,76 @@ impl State {
                     stream
                 }))
                 .collect();
-            self.rows = (0..rows)
-                .map(|_| CachedRow {
-                    cells: vec![Cell::EMPTY; columns],
-                    dirty: true,
-                })
-                .collect();
+            self.rows = vec![vec![Cell::EMPTY; pairs]; rows];
+            for pair in 0..pairs {
+                self.update_column(pair);
+            }
             self.last_tick = None;
         }
         if self.scale != scale {
-            self.blank = None;
+            self.baseline_metrics = None;
             self.glyphs.fill(None);
         }
         self.scale = scale;
-        resized
     }
 
-    fn advance(&mut self, now: Instant, running: bool) -> bool {
+    fn advance(&mut self, now: Instant, running: bool) {
         if !running {
             self.last_tick = None;
-            return false;
+            return;
         }
         let Some(last_tick) = self.last_tick else {
             self.last_tick = Some(now);
-            return true;
+            return;
         };
         let elapsed = now.saturating_duration_since(last_tick);
-        if elapsed < Duration::from_millis(33) {
-            return false;
+        if elapsed < FRAME_INTERVAL {
+            return;
         }
         self.last_tick = Some(now);
         if elapsed > Duration::from_millis(250) {
-            return false;
-        }
-        let delta = elapsed.as_secs_f32().min(0.1);
-        for streams in &mut self.streams {
-            for stream in streams {
-                stream.head += stream.speed * delta;
-                if stream.head - stream.length as f32 >= self.rows.len() as f32 {
-                    *stream = Stream::new(self.rows.len(), &mut self.random);
-                }
-            }
-        }
-        true
-    }
-
-    fn update_row(&mut self, index: usize) {
-        let row = &mut self.rows[index];
-        if !row.dirty {
             return;
         }
-        row.dirty = false;
-        for (column, cell) in row.cells.iter_mut().enumerate() {
-            let mut next = Cell::EMPTY;
-            if column % 2 == 0 {
-                for stream in &self.streams[column / 2] {
-                    let candidate = stream.cell(index);
-                    if candidate.tone > next.tone {
-                        next = candidate;
-                    }
+        let delta = elapsed.as_secs_f32().min(0.1);
+        let row_count = self.rows.len();
+        for pair in 0..self.streams.len() {
+            let mut changed = false;
+            for stream in &mut self.streams[pair] {
+                let previous = stream.head.floor() as i32;
+                stream.head += stream.speed * delta;
+                let reset = stream.head - stream.length as f32 >= row_count as f32;
+                if reset {
+                    *stream = Stream::new(row_count, &mut self.random);
+                }
+                if reset || stream.head.floor() as i32 != previous {
+                    changed = true;
                 }
             }
-            *cell = next;
+            if changed {
+                self.update_column(pair);
+            }
         }
     }
 
-    fn shape_glyph(&self, glyph: char, tone: u8, window: &Window) -> ShapedLine {
+    fn update_column(&mut self, pair: usize) {
+        let streams = &self.streams[pair];
+        for (row, cells) in self.rows.iter_mut().enumerate() {
+            let mut next = Cell::EMPTY;
+            for stream in streams {
+                let candidate = stream.cell(row);
+                if candidate.tone > next.tone {
+                    next = candidate;
+                }
+            }
+            cells[pair] = next;
+        }
+    }
+
+    fn shape_glyph(&self, glyph: char, window: &Window) -> ShapedLine {
         let text = glyph.to_string();
         let run = TextRun {
             len: text.len(), font: font("Menlo"),
-            color: rgb(match tone { 3 => 0xffffff, 2 => 0x00ff00, 1 => 0x00aa00, _ => 0x000000 }).into(),
+            color: rgb(0x00ff00).into(),
             background_color: None, underline: None, strikethrough: None,
         };
         window.text_system().shape_line(text.into(), px(13. * self.scale), &[run], Some(px(8. * self.scale)))
@@ -242,46 +239,46 @@ impl State {
             self.frame_task = None;
             return;
         }
-        let resized = self.resize(bounds);
+        self.resize(bounds);
         let running = super::matrix_surface::animation_running(window, cx);
-        let update = self.advance(Instant::now(), running) || resized;
-        if update {
-            for row in &mut self.rows {
-                row.dirty = true;
-            }
-        }
+        self.advance(Instant::now(), running);
         let line_height = px(16. * self.scale);
         let first = (f32::from(visible.top() - bounds.top()) / f32::from(line_height))
             .floor().max(0.) as usize;
         let end = ((f32::from(visible.bottom() - bounds.top()) / f32::from(line_height))
             .ceil() as usize).min(self.rows.len());
-        if self.blank.is_none() { self.blank = Some(self.shape_glyph(' ', 0, window)); }
+        let (mut ascent, mut descent) = match self.baseline_metrics {
+            Some(metrics) => metrics,
+            None => {
+                let blank = self.shape_glyph(' ', window);
+                let metrics = (blank.ascent, blank.descent);
+                self.baseline_metrics = Some(metrics);
+                metrics
+            }
+        };
+        let mut baseline = (line_height - ascent - descent) / 2. + ascent;
+        let pair_step = 16. * self.scale;
         window.with_content_mask(Some(ContentMask { bounds: visible }), |window| {
             window.paint_quad(fill(visible, rgb(0x000000)));
             for index in first..end {
-                self.update_row(index);
-                let Some(blank) = &self.blank else { continue; };
-                let (mut ascent, mut descent) = (blank.ascent, blank.descent);
-                for column in 0..self.columns {
-                    let cell = self.rows[index].cells[column];
+                let row_top = bounds.top() + line_height * index as f32;
+                for pair in 0..self.streams.len() {
+                    let cell = self.rows[index][pair];
                     if cell.tone == 0 { continue; }
-                    let key = cell.glyph * 3 + usize::from(cell.tone - 1);
-                    if self.glyphs[key].is_none() {
-                        self.glyphs[key] = Some(self.shape_glyph(ALPHABET[cell.glyph], cell.tone, window));
+                    if self.glyphs[cell.glyph].is_none() {
+                        let shaped = self.shape_glyph(ALPHABET[cell.glyph], window);
+                        if shaped.ascent > ascent || shaped.descent > descent {
+                            ascent = ascent.max(shaped.ascent);
+                            descent = descent.max(shaped.descent);
+                            self.baseline_metrics = Some((ascent, descent));
+                            baseline = (line_height - ascent - descent) / 2. + ascent;
+                        }
+                        self.glyphs[cell.glyph] = Some(shaped);
                     }
-                    if let Some(line) = &self.glyphs[key] {
-                        ascent = ascent.max(line.ascent);
-                        descent = descent.max(line.descent);
-                    }
-                }
-                let baseline = (line_height - ascent - descent) / 2. + ascent;
-                for (column, cell) in self.rows[index].cells.iter().enumerate() {
-                    if cell.tone == 0 { continue; }
-                    let key = cell.glyph * 3 + usize::from(cell.tone - 1);
-                    let Some(line) = &self.glyphs[key] else { continue; };
+                    let Some(line) = &self.glyphs[cell.glyph] else { continue; };
                     let glyph_baseline = (line_height - line.ascent - line.descent) / 2. + line.ascent;
-                    let origin = point(bounds.left() + px(8. * self.scale * column as f32),
-                        bounds.top() + line_height * index as f32 + baseline - glyph_baseline);
+                    let origin = point(bounds.left() + px(pair_step * pair as f32),
+                        row_top + baseline - glyph_baseline);
                     let color = rgb(match cell.tone { 3 => 0xffffff, 2 => 0x00ff00, _ => 0x00aa00 }).into();
                     if let Err(error) = super::matrix_surface::paint_animation_line(line, origin, line_height, color, None, window) {
                         eprintln!("Matrix rain paint failed: {error}");
@@ -291,7 +288,7 @@ impl State {
                 }
             }
         });
-        super::matrix_surface::schedule_animation_frame(self.last_tick, Duration::from_millis(33),
+        super::matrix_surface::schedule_animation_frame(self.last_tick, FRAME_INTERVAL,
             &mut self.frame_task, running, window, cx);
     }
 }

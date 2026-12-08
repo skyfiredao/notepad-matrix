@@ -58,8 +58,6 @@ This inventory follows the locked macOS ARM64 normal dependency graph with `nati
 | `base64` | `0.22.1` | `MIT OR Apache-2.0` | [Source](https://github.com/marshallpierce/rust-base64) | [apache-2.0](#apache-2.0), [mit](#mit) | [notice-41](#notice-41) |
 | `base64ct` | `1.8.3` | `Apache-2.0 OR MIT` | [Source](https://github.com/RustCrypto/formats) | [apache-2.0](#apache-2.0), [mit](#mit) | [notice-204](#notice-204) |
 | `bcrypt-pbkdf` | `0.11.0` | `MIT OR Apache-2.0` | [Source](https://github.com/RustCrypto/password-hashes) | [apache-2.0](#apache-2.0), [mit](#mit) | [notice-205](#notice-205) |
-| `bit-set` | `0.8.0` | `Apache-2.0 OR MIT` | [Source](https://github.com/contain-rs/bit-set) | [apache-2.0](#apache-2.0), [mit](#mit) | [notice-128](#notice-128) |
-| `bit-vec` | `0.8.0` | `Apache-2.0 OR MIT` | [Source](https://github.com/contain-rs/bit-vec) | [apache-2.0](#apache-2.0), [mit](#mit) | [notice-128](#notice-128) |
 | `bit_field` | `0.10.3` | `Apache-2.0/MIT` | [Source](https://github.com/phil-opp/rust-bit-field) | [apache-2.0](#apache-2.0), [mit](#mit) | [notice-170](#notice-170), [notice-59](#notice-59) |
 | `bitflags` | `1.3.2` | `MIT/Apache-2.0` | [Source](https://github.com/bitflags/bitflags) | [apache-2.0](#apache-2.0), [mit](#mit) | [notice-34](#notice-34) |
 | `bitflags` | `2.13.2` | `MIT OR Apache-2.0` | [Source](https://github.com/bitflags/bitflags) | [apache-2.0](#apache-2.0), [mit](#mit) | [notice-34](#notice-34) |
@@ -138,7 +136,6 @@ This inventory follows the locked macOS ARM64 normal dependency graph with `nati
 | `event-listener` | `5.4.2` | `Apache-2.0 OR MIT` | [Source](https://github.com/smol-rs/event-listener) | [apache-2.0](#apache-2.0), [mit](#mit) | — |
 | `event-listener-strategy` | `0.5.4` | `Apache-2.0 OR MIT` | [Source](https://github.com/smol-rs/event-listener-strategy) | [apache-2.0](#apache-2.0), [mit](#mit) | — |
 | `exr` | `1.74.2` | `BSD-3-Clause` | [Source](https://github.com/johannesvollmer/exrs) | — | [notice-2](#notice-2) |
-| `fancy-regex` | `0.20.1` | `MIT` | [Source](https://github.com/fancy-regex/fancy-regex) | [mit](#mit) | [notice-151](#notice-151), [notice-3](#notice-3) |
 | `fastrand` | `2.5.0` | `Apache-2.0 OR MIT` | [Source](https://github.com/smol-rs/fastrand) | [apache-2.0](#apache-2.0), [mit](#mit) | — |
 | `fax` | `0.2.7` | `MIT` | [Source](https://github.com/pdf-rs/fax) | [mit](#mit) | [notice-171](#notice-171) |
 | `fdeflate` | `0.3.7` | `MIT OR Apache-2.0` | [Source](https://github.com/image-rs/fdeflate) | [apache-2.0](#apache-2.0), [mit](#mit) | — |

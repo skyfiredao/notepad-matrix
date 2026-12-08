@@ -278,12 +278,84 @@ pub struct RecoverySnapshot {
     raw: Option<Vec<u8>>,
 }
 
+struct BufferFingerprint {
+    id: BufferId,
+    modified: bool,
+    large_file: bool,
+    has_text_edits: bool,
+    len_bytes: usize,
+    text_revision: std::sync::Arc<()>,
+    format: UnicodeFormat,
+    codepage: Option<crate::files::ByteFormatCodePage>,
+    line_ending: crate::input::LineEnding,
+    selection: Selection,
+    selections: crate::editor::SelectionSet,
+    language: String,
+    udl: Option<String>,
+    pinned: bool,
+    monitoring: bool,
+    user_read_only: bool,
+    bookmarks: Vec<usize>,
+    disk: Option<(PathBuf, usize, Option<std::time::SystemTime>)>,
+}
+
+impl BufferFingerprint {
+    fn matches(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.modified == other.modified
+            && self.large_file == other.large_file
+            && self.has_text_edits == other.has_text_edits
+            && self.len_bytes == other.len_bytes
+            && std::sync::Arc::ptr_eq(&self.text_revision, &other.text_revision)
+            && self.format == other.format
+            && self.codepage == other.codepage
+            && self.line_ending == other.line_ending
+            && self.selection == other.selection
+            && self.selections == other.selections
+            && self.language == other.language
+            && self.udl == other.udl
+            && self.pinned == other.pinned
+            && self.monitoring == other.monitoring
+            && self.user_read_only == other.user_read_only
+            && self.bookmarks == other.bookmarks
+            && self.disk == other.disk
+    }
+}
+
+struct CheckpointFingerprint {
+    snapshot_mode: bool,
+    active: BufferId,
+    active_view: ViewId,
+    recent_files: Vec<PathBuf>,
+    recent_files_limit: usize,
+    session_ui: Value,
+    buffers: Vec<BufferFingerprint>,
+    views: [Vec<(BufferId, Selection, crate::editor::SelectionSet, Option<u8>, crate::workspace::DocumentViewState)>; 2],
+    view_actives: [Option<BufferId>; 2],
+}
+
+impl CheckpointFingerprint {
+    fn matches(&self, other: &Self) -> bool {
+        self.snapshot_mode == other.snapshot_mode
+            && self.active == other.active
+            && self.active_view == other.active_view
+            && self.recent_files == other.recent_files
+            && self.recent_files_limit == other.recent_files_limit
+            && self.session_ui == other.session_ui
+            && self.view_actives == other.view_actives
+            && self.views == other.views
+            && self.buffers.len() == other.buffers.len()
+            && self.buffers.iter().zip(&other.buffers).all(|(a, b)| a.matches(b))
+    }
+}
+
 pub struct RecoverySession {
     store: ConfigStore,
     key: String,
     _lease: File,
     buffers: BTreeMap<BufferId, String>,
     backup_revisions: BTreeMap<BufferId, (std::sync::Arc<()>, UnicodeFormat, Option<crate::files::ByteFormatCodePage>)>,
+    last_checkpoint_fingerprint: Option<CheckpointFingerprint>,
     next_snapshot: u64,
     restore_warnings: Vec<String>,
     snapshot_mode: bool,
@@ -459,7 +531,7 @@ impl RecoveryManager {
         let empty = Workspace::new();
         let ids = BTreeSet::new();
         for session in &mut self.sessions {
-            session.checkpoint_selected(&empty, Some(&ids), &BTreeSet::new())?;
+            session.checkpoint_selected(&empty, Some(&ids), &BTreeSet::new(), true)?;
         }
         Ok(())
     }
@@ -564,13 +636,22 @@ impl RecoveryManager {
     }
 
     pub fn checkpoint(&mut self, workspace: &Workspace) -> io::Result<()> {
-        self.finish_guarded_exit(workspace, &BTreeSet::new())
+        self.checkpoint_inner(workspace, &BTreeSet::new(), false)
     }
 
     pub fn finish_guarded_exit(
         &mut self,
         workspace: &Workspace,
         discarded: &BTreeSet<BufferId>,
+    ) -> io::Result<()> {
+        self.checkpoint_inner(workspace, discarded, true)
+    }
+
+    fn checkpoint_inner(
+        &mut self,
+        workspace: &Workspace,
+        discarded: &BTreeSet<BufferId>,
+        force: bool,
     ) -> io::Result<()> {
         if !self.remember_last_session { return self.discard_all(); }
         let owned = self
@@ -591,7 +672,7 @@ impl RecoveryManager {
         }
         for session in &mut self.sessions {
             let ids = session.buffers.keys().copied().collect::<BTreeSet<_>>();
-            session.checkpoint_selected(workspace, Some(&ids), discarded)?;
+            session.checkpoint_selected(workspace, Some(&ids), discarded, force)?;
         }
         Ok(())
     }
@@ -623,6 +704,7 @@ impl RecoverySession {
             _lease: lease,
             buffers: BTreeMap::new(),
             backup_revisions: BTreeMap::new(),
+            last_checkpoint_fingerprint: None,
             next_snapshot: 1,
             restore_warnings: Vec::new(),
             snapshot_mode: true,
@@ -673,6 +755,7 @@ impl RecoverySession {
             _lease: lease,
             buffers: BTreeMap::new(),
             backup_revisions: BTreeMap::new(),
+            last_checkpoint_fingerprint: None,
             next_snapshot: 1,
             restore_warnings: Vec::new(),
             snapshot_mode: true,
@@ -966,7 +1049,7 @@ impl RecoverySession {
             }
             buffers.insert(id, key);
         }
-        if let Some(views) = manifest.get("views").and_then(Value::as_array) {
+        if let Some(views) = manifest.get("views").and_then(Value::as_array).filter(|_| !buffers.is_empty()) {
             let mut memberships: [Vec<BufferId>; 2] = [
                 workspace
                     .view_buffer_ids(ViewId::Primary)
@@ -983,26 +1066,33 @@ impl RecoverySession {
             ];
             let mut actives = [None, None];
             for (index, view) in views.iter().enumerate() {
+                let mut restored_active = None;
                 if let Some(entries) = view.get("documents").and_then(Value::as_array) {
                     for entry in entries {
                         if let Some((id, _)) = buffers.iter().find(|(_, key)| {
                             entry.get("key").and_then(Value::as_str) == Some(key.as_str())
                         }) {
                             memberships[index].push(*id);
+                            restored_active = Some(*id);
                             if entry.get("key") == view.get("active") {
                                 actives[index] = Some(*id);
                             }
                         }
                     }
                 }
-                actives[index] = actives[index].or_else(|| memberships[index].first().copied());
+                actives[index] = actives[index].or(restored_active)
+                    .or_else(|| memberships[index].first().copied());
             }
             let desired = if manifest["active_view"].as_u64() == Some(1) {
                 ViewId::Secondary
             } else {
                 ViewId::Primary
             };
-            let desired = if actives[desired as usize].is_some() {
+            let desired = if actives[desired as usize].is_some_and(|id| buffers.contains_key(&id)) {
+                desired
+            } else if actives[desired.other() as usize].is_some_and(|id| buffers.contains_key(&id)) {
+                desired.other()
+            } else if actives[desired as usize].is_some() {
                 desired
             } else {
                 desired.other()
@@ -1137,7 +1227,7 @@ impl RecoverySession {
     }
 
     pub fn checkpoint(&mut self, workspace: &Workspace) -> io::Result<()> {
-        self.checkpoint_selected(workspace, None, &BTreeSet::new())
+        self.checkpoint_selected(workspace, None, &BTreeSet::new(), true)
     }
 
     fn assign(&mut self, id: BufferId) -> io::Result<String> {
@@ -1153,12 +1243,101 @@ impl RecoverySession {
         Ok(key)
     }
 
+    fn checkpoint_fingerprint(
+        &self,
+        workspace: &Workspace,
+        ids: Option<&BTreeSet<BufferId>>,
+    ) -> CheckpointFingerprint {
+        let buffers = workspace
+            .buffers()
+            .iter()
+            .filter(|buffer| {
+                (buffer.disk_file.is_some() || buffer.editor.document().len_bytes() > 0)
+                    && ids.is_none_or(|ids| ids.contains(&buffer.id()))
+            })
+            .map(|buffer| {
+                let doc = buffer.editor.document();
+                BufferFingerprint {
+                    id: buffer.id(),
+                    modified: buffer.is_modified(),
+                    large_file: buffer.is_large_file(),
+                    has_text_edits: doc.has_text_edits(),
+                    len_bytes: doc.len_bytes(),
+                    text_revision: doc.text_revision(),
+                    format: buffer.format(),
+                    codepage: buffer.byte_code_page(),
+                    line_ending: buffer.editor.line_ending(),
+                    selection: doc.selection(),
+                    selections: doc.selections().clone(),
+                    language: buffer.language().key().to_owned(),
+                    udl: buffer.udl_name().map(str::to_owned),
+                    pinned: buffer.is_pinned(),
+                    monitoring: buffer.is_monitoring(),
+                    user_read_only: buffer.is_user_read_only(),
+                    bookmarks: doc.bookmarked_lines().collect(),
+                    disk: buffer.disk_file.as_ref().map(|file| {
+                        (
+                            file.path().to_owned(),
+                            file.loaded_len(),
+                            file.original_modified(),
+                        )
+                    }),
+                }
+            })
+            .collect();
+        let views = [ViewId::Primary, ViewId::Secondary].map(|view| {
+            workspace
+                .view_buffer_ids(view)
+                .iter()
+                .filter(|id| ids.is_none_or(|ids| ids.contains(id)))
+                .filter_map(|id| {
+                    let editor = workspace.editor_in_view(view, *id)?;
+                    let doc = editor.document();
+                    let state = workspace.view_state(view, *id).cloned().unwrap_or_default();
+                    Some((
+                        *id,
+                        doc.selection(),
+                        doc.selections().clone(),
+                        workspace.tab_color(view, *id),
+                        state,
+                    ))
+                })
+                .collect()
+        });
+        let view_actives = [
+            workspace.active_id_in_view(ViewId::Primary),
+            workspace.active_id_in_view(ViewId::Secondary),
+        ];
+        CheckpointFingerprint {
+            snapshot_mode: self.snapshot_mode,
+            active: workspace.active().id(),
+            active_view: workspace.active_view(),
+            recent_files: workspace.recently_closed().to_vec(),
+            recent_files_limit: workspace.recent_files_limit(),
+            session_ui: workspace.session_ui().clone(),
+            buffers,
+            views,
+            view_actives,
+        }
+    }
+
     fn checkpoint_selected(
         &mut self,
         workspace: &Workspace,
         ids: Option<&BTreeSet<BufferId>>,
         discarded: &BTreeSet<BufferId>,
+        force: bool,
     ) -> io::Result<()> {
+        let fingerprint = (!force && discarded.is_empty())
+            .then(|| self.checkpoint_fingerprint(workspace, ids));
+        if let Some(current_fp) = &fingerprint
+            && self
+                .last_checkpoint_fingerprint
+                .as_ref()
+                .is_some_and(|previous_fp| previous_fp.matches(current_fp))
+        {
+            return Ok(());
+        }
         let _maintenance = crate::backup_retention::recovery_lock(&self.store)?;
         validate_session_ui(workspace.session_ui())?;
         let defaults = serde_json::json!({"schema_version": 1, "snapshots": [], "next_snapshot": 1, "active": null});
@@ -1190,6 +1369,7 @@ impl RecoverySession {
                 && buffer.is_modified()
                 && !buffer.is_large_file()
                 && !discarded.contains(&buffer.id())
+                && (previous.contains(&key) || buffer.editor.document().has_text_edits())
             {
                 let revision = buffer.editor.document().text_revision();
                 let modified =
@@ -1203,14 +1383,16 @@ impl RecoverySession {
                 RecoverySnapshot::capture(buffer)?.save_with_modification(
                     &self.store,
                     &key,
-                    modified,
+                    Some(modified),
                 )?;
                 self.backup_revisions
                     .insert(buffer.id(), (revision, buffer.format(), buffer.byte_code_page()));
                 let metadata = self.store.load_json(&snapshot_metadata_path(&key)?)?;
-                buffer.set_backup_modified(Some(
-                    fs::metadata(raw_backup::path(&self.store, &metadata)?)?.modified()?,
-                ));
+                buffer.set_backup_modified(match fs::metadata(raw_backup::path(&self.store, &metadata)?) {
+                    Ok(metadata) => Some(metadata.modified()?),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                    Err(error) => return Err(error),
+                });
                 keys.push(key.clone());
             }
             if !keys.contains(&key) { buffer.set_backup_modified(None); }
@@ -1307,6 +1489,7 @@ impl RecoverySession {
             .retain(|id, _| workspace.buffers().iter().any(|buffer| buffer.id() == *id));
         self.backup_revisions
             .retain(|id, _| self.buffers.get(id).is_some_and(|key| keys.contains(key)));
+        self.last_checkpoint_fingerprint = fingerprint;
         Ok(())
     }
 }
@@ -1462,14 +1645,14 @@ impl RecoverySnapshot {
 
     pub fn save(&self, store: &ConfigStore, key: &str) -> io::Result<()> {
         let _maintenance = crate::backup_retention::recovery_lock(store)?;
-        self.save_with_modification(store, key, false)
+        self.save_with_modification(store, key, None)
     }
 
     fn save_with_modification(
         &self,
         store: &ConfigStore,
         key: &str,
-        modified: bool,
+        modified: Option<bool>,
     ) -> io::Result<()> {
         let metadata_path = snapshot_metadata_path(key)?;
         let mut metadata_has_body = false;
@@ -1483,7 +1666,10 @@ impl RecoverySnapshot {
                 let backup_missing = if document.get("backupFilePath").is_some() {
                     !raw_backup::path(store, &document)?.try_exists()?
                 } else { true };
-                if modified || backup_missing {
+                if modified == Some(false) && backup_missing && document.get("backupFilePath").is_some() {
+                    return Ok(());
+                }
+                if modified == Some(true) || backup_missing {
                     (Some(document), true)
                 } else {
                     let snapshot = Self::from_document(store, document)?;

@@ -68,8 +68,6 @@ impl MatrixWindow {
                 return None;
             }
         };
-        let mut definition = self.style_config.effective_language(definition, self.dark);
-        self.apply_editing_language_properties(&mut definition);
         let document = self.workspace.active().id();
         let revision = self.editor().display_revision();
         let profile = self.editor_style_profile();
@@ -77,8 +75,8 @@ impl MatrixWindow {
         let style_revision = self.style_config.revision();
         if self.builtin.syntax_cache.as_ref().is_some_and(|cache| {
             cache.document == document
+                && cache.runtime.definition().id == id
                 && cache.revision == revision
-                && cache.runtime.definition() == &definition
                 && cache.style_revision == style_revision
                 && cache.profile == profile
                 && cache.dark == self.dark
@@ -86,6 +84,8 @@ impl MatrixWindow {
         }) {
             return Some(crate::builtin_language::CacheUpdate::Unchanged);
         }
+        let mut definition = self.style_config.effective_language(definition, self.dark);
+        self.apply_editing_language_properties(&mut definition);
         self.editor_chrome.invalidate_layout();
         self.editor_painted_revision = None;
         let text = self.editor().display_text();

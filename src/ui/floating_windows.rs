@@ -492,12 +492,17 @@ impl Render for FloatingWindow {
             } else {
                 ("auxiliary-caption-close", "auxiliary-close-icon")
             };
+            let maximizable = matches!(kind, DialogKind::MarkdownPreview | DialogKind::WindowManager);
             window_caption::frame()
-                .child(window_caption::title(title).on_mouse_down(MouseButton::Left, cx.listener(|_, _, window, cx| {
+                .child(window_caption::title(title).on_mouse_down(MouseButton::Left, cx.listener(move |_, event: &gpui::MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    window.start_window_move();
+                    if event.click_count == 2 && maximizable {
+                        if !matrix_surface::locked() { window.zoom_window(); }
+                    } else {
+                        window.start_window_move();
+                    }
                 })))
-                .when(matches!(kind, DialogKind::MarkdownPreview | DialogKind::WindowManager), |caption| {
+                .when(maximizable, |caption| {
                     let maximized = window.is_maximized();
                     caption.child(div().id("auxiliary-caption-maximize").role(Role::Button)
                         .aria_label(if maximized { "Restore" } else { "Maximize" })

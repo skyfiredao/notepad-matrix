@@ -42,5 +42,35 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     std::fs::write(out.join("mermaid-script.deflate"), packed)?;
     std::fs::write(out.join("mermaid-source-len.rs"), format!("{}usize", bytes.len()))?;
+    for (relative, output_name) in [
+        ("assets/languages.json", "languages.json.deflate"),
+        ("assets/languages.themes.json", "languages.themes.json.deflate"),
+    ] {
+        let path = manifest.join(relative);
+        println!("cargo:rerun-if-changed={}", path.display());
+        let raw = std::fs::read(&path)?;
+        let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
+        encoder.write_all(&raw)?;
+        std::fs::write(out.join(output_name), encoder.finish()?)?;
+    }
+    let native_lang_dir = manifest.join("assets/nativeLang");
+    let native_lang_out = out.join("nativeLang");
+    std::fs::create_dir_all(&native_lang_out)?;
+    println!("cargo:rerun-if-changed={}", native_lang_dir.display());
+    for entry in std::fs::read_dir(&native_lang_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("xml") {
+            continue;
+        }
+        println!("cargo:rerun-if-changed={}", path.display());
+        let raw = std::fs::read(&path)?;
+        let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
+        encoder.write_all(&raw)?;
+        let name = entry.file_name();
+        let mut out_name = name.to_os_string();
+        out_name.push(".deflate");
+        std::fs::write(native_lang_out.join(out_name), encoder.finish()?)?;
+    }
     Ok(())
 }

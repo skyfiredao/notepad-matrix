@@ -7,8 +7,36 @@ use serde_json::Value;
 
 pub const SCHEMA_VERSION: u64 = 1;
 pub const SOURCE_REVISION: &str = "d87f8bd8db9baebbfd38b580eb22c7eb05cd2b7e";
-pub const EMBEDDED_CATALOG: &str = include_str!("../assets/languages.json");
-pub const EMBEDDED_THEMES: &str = include_str!("../assets/languages.themes.json");
+const EMBEDDED_CATALOG_DEFLATE: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/languages.json.deflate"));
+const EMBEDDED_THEMES_DEFLATE: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/languages.themes.json.deflate"));
+
+fn decode_deflate_str(packed: &[u8]) -> Result<String, CatalogError> {
+    let mut text = String::new();
+    std::io::Read::read_to_string(
+        &mut flate2::bufread::DeflateDecoder::new(packed),
+        &mut text,
+    )
+    .map_err(|error| CatalogError(error.to_string()))?;
+    Ok(text)
+}
+
+pub fn embedded_catalog() -> Result<&'static str, CatalogError> {
+    static CATALOG_TEXT: OnceLock<Result<String, CatalogError>> = OnceLock::new();
+    CATALOG_TEXT
+        .get_or_init(|| decode_deflate_str(EMBEDDED_CATALOG_DEFLATE))
+        .as_deref()
+        .map_err(Clone::clone)
+}
+
+pub fn embedded_themes() -> Result<&'static str, CatalogError> {
+    static THEMES_TEXT: OnceLock<Result<String, CatalogError>> = OnceLock::new();
+    THEMES_TEXT
+        .get_or_init(|| decode_deflate_str(EMBEDDED_THEMES_DEFLATE))
+        .as_deref()
+        .map_err(Clone::clone)
+}
 
 pub use crate::lexers::{FoldLevel, FoldRange, LexResult, Span as TokenSpan};
 
@@ -129,7 +157,7 @@ impl ThemeCatalog {
                 "unsupported theme catalog schema or source version",
             ));
         }
-        let frozen: Value = serde_json::from_str(EMBEDDED_THEMES)
+        let frozen: Value = serde_json::from_str(embedded_themes()?)
             .map_err(|error| invalid(format!("embedded themes: {error}")))?;
         if root != frozen {
             return Err(invalid("theme data differs from the fixed source version"));
@@ -404,7 +432,7 @@ impl LanguageCatalog {
                 }
             }
         }
-        let frozen: Value = serde_json::from_str(EMBEDDED_CATALOG)
+        let frozen: Value = serde_json::from_str(embedded_catalog()?)
             .map_err(|error| invalid(format!("embedded catalog: {error}")))?;
         if root != frozen {
             return Err(invalid(
@@ -413,7 +441,7 @@ impl LanguageCatalog {
         }
         Ok(Self {
             profiles,
-            themes: ThemeCatalog::from_json(EMBEDDED_THEMES)?,
+            themes: ThemeCatalog::from_json(embedded_themes()?)?,
             source_revision: SOURCE_REVISION.into(),
             source_hashes,
         })
@@ -510,6 +538,6 @@ impl LanguageCatalog {
 pub fn catalog() -> Result<&'static LanguageCatalog, &'static CatalogError> {
     static CATALOG: OnceLock<Result<LanguageCatalog, CatalogError>> = OnceLock::new();
     CATALOG
-        .get_or_init(|| LanguageCatalog::from_json(EMBEDDED_CATALOG))
+        .get_or_init(|| embedded_catalog().and_then(LanguageCatalog::from_json))
         .as_ref()
 }

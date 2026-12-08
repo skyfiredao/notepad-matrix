@@ -75,6 +75,7 @@ mod monitoring_surface;
 mod native_quit;
 mod native_path_prompt;
 mod native_app_launch;
+mod native_text_view;
 mod panel_surface;
 mod preferences_surface;
 mod config_directory_ui;
@@ -287,14 +288,7 @@ struct MatrixWindow {
     menu_focus: FocusHandle,
     previous_focus: Option<FocusHandle>,
     menu_bar: MenuBar,
-    menu_scroll: Vec<gpui::ScrollHandle>,
-    menu_root_scroll: gpui::ScrollHandle,
-    menu_root_reveal: Option<(usize, gpui::Pixels, gpui::Pixels)>,
-    menu_font_family: RefCell<Option<(String, String)>>,
-    menu_highlight_depth: usize,
-    menu_anchor: Option<gpui::Point<gpui::Pixels>>,
-    menu_submenu_only: bool,
-    menu_right_shortcuts_hidden: bool,
+    menu_ui: menu_surface::MenuUiState,
     language_menu_compact: bool,
     alt_pressed: bool,
     alt_used: bool,
@@ -497,6 +491,14 @@ impl MatrixWindow {
         focus.focus(window, cx);
         let editor_focus = cx.focus_handle();
         editor_focus.focus(window, cx);
+        cx.on_focus(&editor_focus, window, |view: &mut Self, window, cx| {
+            view.restart_appearance_caret(view.pref_int("Caret.blinkRate", 500), window, cx);
+        })
+        .detach();
+        cx.on_blur(&editor_focus, window, |view: &mut Self, _, _| {
+            view.pause_appearance_caret();
+        })
+        .detach();
         let workspace = crate::workspace::Workspace::new();
         let editor = &workspace.active().editor;
         let editor_observed_revision = editor.display_revision();
@@ -508,6 +510,13 @@ impl MatrixWindow {
                 view.tab_scroll_repeat = None;
                 view.cancel_finder_drag();
                 view.defer_intelligence_focus_loss(cx);
+                view.pause_appearance_caret();
+                view.pause_folder_watch();
+                view.sync_monitoring_activity(window, cx);
+            } else {
+                view.restart_appearance_caret(view.pref_int("Caret.blinkRate", 500), window, cx);
+                view.resume_folder_watch(window, cx);
+                view.sync_monitoring_activity(window, cx);
             }
             cx.notify();
         })
@@ -561,14 +570,7 @@ impl MatrixWindow {
             menu_focus: cx.focus_handle(),
             previous_focus: None,
             menu_bar: MenuBar::default(),
-            menu_scroll: Vec::new(),
-            menu_root_scroll: gpui::ScrollHandle::new(),
-            menu_root_reveal: None,
-            menu_font_family: RefCell::new(None),
-            menu_highlight_depth: 0,
-            menu_anchor: None,
-            menu_submenu_only: false,
-            menu_right_shortcuts_hidden: false,
+            menu_ui: menu_surface::MenuUiState::new(),
             language_menu_compact: true,
             alt_pressed: false,
             alt_used: false,
@@ -862,8 +864,8 @@ impl MatrixWindow {
         } else {
             input
         };
-        let input = if self.menu_anchor.is_some()
-            && (self.menu_submenu_only || self.menu_bar.popup_count() == 1)
+        let input = if self.menu_ui.anchor.is_some()
+            && (self.menu_ui.submenu_only || self.menu_bar.popup_count() == 1)
             && matches!(&input, MenuEvent::Escape)
         {
             MenuEvent::Dismiss
@@ -880,8 +882,8 @@ impl MatrixWindow {
                 | MenuEvent::ToggleRoot(_)
                 | MenuEvent::HoverRoot(_)
         ) {
-            self.menu_anchor = None;
-            self.menu_submenu_only = false;
+            self.menu_ui.anchor = None;
+            self.menu_ui.submenu_only = false;
         }
         let old = self.menu_bar.mode();
         let root = match &input {
@@ -893,11 +895,11 @@ impl MatrixWindow {
         }
         let availability = menu_surface::availability(self, window, cx);
         let input = if self.menu_bar.mode() == MenuMode::Open
-            && self.menu_highlight_depth < self.menu_bar.popup_count()
+            && self.menu_ui.highlight_depth < self.menu_bar.popup_count()
         {
             match input { MenuEvent::Down => MenuEvent::First, MenuEvent::Up => MenuEvent::Last, other => other }
         } else { input };
-        self.menu_highlight_depth = match &input {
+        self.menu_ui.highlight_depth = match &input {
             MenuEvent::ToggleRoot(_) | MenuEvent::HoverRoot(_) | MenuEvent::OpenContext(_, _) | MenuEvent::OpenDocuments(_) => 0,
             MenuEvent::Hover { path, .. } | MenuEvent::Click { path, .. } | MenuEvent::ClickAtRevision { path, .. } => path.len(),
             MenuEvent::Dismiss => 0,
@@ -908,8 +910,8 @@ impl MatrixWindow {
             .handle(input, &|command| availability.allows(command));
         let state = self.menu_bar.mode();
         if state != MenuMode::Open {
-            self.menu_anchor = None;
-            self.menu_submenu_only = false;
+            self.menu_ui.anchor = None;
+            self.menu_ui.submenu_only = false;
         }
         if old == MenuMode::Closed && state != MenuMode::Closed {
             self.editor_dragging = false;
@@ -1996,9 +1998,13 @@ impl MatrixWindow {
                             .items_center()
                             .px(px(8.))
                             .gap(px(5.))
-                            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, window, cx| {
+                            .on_mouse_down(MouseButton::Left, cx.listener(|_, event: &gpui::MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
-                                window.start_window_move()
+                                if event.click_count == 2 {
+                                    window.zoom_window();
+                                } else {
+                                    window.start_window_move();
+                                }
                             }))
                             .child(
                                 gpui::img(toolbar_icons::ToolbarIcon::Application.image())
@@ -2203,7 +2209,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     application.on_open_urls(move |urls| {
         let request = launch_request_surface::native_open_urls(urls,
             !incoming_launched.load(std::sync::atomic::Ordering::Acquire));
-        incoming_paths.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push_back(request);
+        incoming_paths.push(request);
     });
     application.run(move |cx: &mut App| {
         if let Err(error) = launch_request_surface::take_startup_handoff(&native_paths, &mut launch) {
@@ -2508,7 +2514,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         view.apply_launch_options(&launch, window, cx);
                     } else if !launch.files.is_empty() {
                         view.start_open_paths(launch.files.clone(), window, cx);
-                    } else if native_paths.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty() {
+                    } else if native_paths.is_empty() {
                         view.complete_file_preferences_startup(window, cx);
                     }
                     let defaults = view.annotate_shortcut_bindings(original_bindings.clone());
