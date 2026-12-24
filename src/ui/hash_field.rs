@@ -76,6 +76,29 @@ impl Field {
         cx.notify();
     }
 
+    fn make_layout(&self, bounds: Bounds<Pixels>, window: &Window) -> Layout {
+        let text = self.state.display_text();
+        let mut start = 0;
+        let mut rows = Vec::new();
+        for (index, line) in text.split('\n').enumerate() {
+            if index >= self.first_line && rows.len() < 6 {
+                let visible = line.strip_suffix('\r').unwrap_or(line);
+                let run = TextRun { len: visible.len(), font: gpui::font(dialog_font::font_family()),
+                    color: rgb(if self.dark { 0xf0f0f0 } else { 0x202020 }).into(),
+                    background_color: None, underline: None, strikethrough: None };
+                let shaped = window.text_system().shape_line(visible.to_owned().into(), px(13.), &[run], None);
+                let origin = point(bounds.left() + px(3.) - self.horizontal,
+                    bounds.top() + px(2. + rows.len() as f32 * 16.));
+                rows.push(Row { start, end: start + visible.len(), line: shaped, origin });
+            }
+            start += line.len() + 1;
+            if rows.len() == 6 { break; }
+        }
+        let content_width = rows.iter().map(|row| row.line.width()).fold(px(0.), |width, next| width.max(next));
+        Layout { bounds, rows, revision: self.state.display_revision(),
+            row_count: text.bytes().filter(|byte| *byte == b'\n').count() + 1, content_width }
+    }
+
     fn byte_at(&self, position: Point<Pixels>) -> Option<usize> {
         let layout = self.layout.as_ref().filter(|layout| layout.revision == self.state.display_revision())?;
         let row = layout.rows.iter().min_by(|a, b| {
@@ -295,27 +318,7 @@ impl Render for Field {
                 if !field.read_only { field.state.redo(); field.changed(Ok(()), window, cx); } cx.stop_propagation();
             }))
             .child(gpui::canvas(move |bounds, window, cx| {
-                let field = entity.read(cx);
-                let text = field.state.display_text();
-                let mut start = 0;
-                let mut rows = Vec::new();
-                for (index, line) in text.split('\n').enumerate() {
-                    if index >= field.first_line && rows.len() < 6 {
-                        let visible = line.strip_suffix('\r').unwrap_or(line);
-                        let run = TextRun { len: visible.len(), font: gpui::font(dialog_font::font_family()),
-                            color: rgb(if field.dark { 0xf0f0f0 } else { 0x202020 }).into(),
-                            background_color: None, underline: None, strikethrough: None };
-                        let shaped = window.text_system().shape_line(visible.to_owned().into(), px(13.), &[run], None);
-                        let origin = point(bounds.left() + px(3.) - field.horizontal,
-                            bounds.top() + px(2. + rows.len() as f32 * 16.));
-                        rows.push(Row { start, end: start + visible.len(), line: shaped, origin });
-                    }
-                    start += line.len() + 1;
-                    if rows.len() == 6 { break; }
-                }
-                let content_width = rows.iter().map(|row| row.line.width()).fold(px(0.), |width, next| width.max(next));
-                Layout { bounds, rows, revision: field.state.display_revision(),
-                    row_count: text.bytes().filter(|byte| *byte == b'\n').count() + 1, content_width }
+                entity.read(cx).make_layout(bounds, window)
             }, move |bounds, layout, window, cx| {
                 let field = paint_entity.read(cx);
                 if layout.revision != field.state.display_revision() { return; }
@@ -416,11 +419,19 @@ impl EntityInputHandler for Field {
         self.changed(result, window, cx);
     }
 
-    fn bounds_for_range(&mut self, range: Range<usize>, _: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
+    fn bounds_for_range(&mut self, range: Range<usize>, bounds: Bounds<Pixels>, window: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
         let bytes = editor_surface::byte_range(&self.state.display_snapshot(), range).ok()?;
-        let layout = self.layout.as_ref()?;
+        let live;
+        let layout = if let Some(layout) = self.layout.as_ref().filter(|layout| layout.revision == self.state.display_revision()) {
+            layout
+        } else {
+            live = self.make_layout(bounds, window);
+            &live
+        };
         let row = layout.rows.iter().find(|row| row.start <= bytes.start.0 && bytes.start.0 <= row.end)?;
-        Some(Bounds::new(point(row.origin.x + row.line.x_for_index(bytes.start.0 - row.start), row.origin.y), size(px(1.), px(16.))))
+        let end = bytes.end.0.min(row.end);
+        Some(Bounds::new(point(row.origin.x + row.line.x_for_index(bytes.start.0 - row.start), row.origin.y),
+            size((row.line.x_for_index(end - row.start) - row.line.x_for_index(bytes.start.0 - row.start)).max(px(1.)), px(16.))))
     }
 
     fn selection_bounds_for_range(&mut self, range: Range<usize>, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) -> Vec<Bounds<Pixels>> {

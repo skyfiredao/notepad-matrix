@@ -73,6 +73,7 @@ pub(super) struct PrintMeasure<'a> {
     other_widths: BTreeMap<(usize, u32), f64>,
     style_fonts: Vec<usize>,
     style_remap: Vec<usize>,
+    remapped_style_fonts: Vec<usize>,
     spans: Arc<Vec<PrintStyleSpan>>,
     control_font: usize,
 }
@@ -89,10 +90,15 @@ impl<'a> PrintMeasure<'a> {
             || style_fonts.iter().any(|font| *font >= fonts.len()) {
             return Err(io::Error::other("print font or style mapping is invalid"));
         }
+        let remapped_count = style_remap.iter().copied().max().map_or(0, |max| max + 1);
+        let mut remapped_style_fonts = vec![0; remapped_count];
+        for (&font, &remapped) in style_fonts.iter().zip(&style_remap) {
+            remapped_style_fonts[remapped] = font;
+        }
         let mut result = Self {
             fonts, attributes: (0..fonts.len()).map(|_| None).collect(),
             ascii_widths: vec![[None; 128]; fonts.len()], seeded_widths: vec![BTreeMap::new(); fonts.len()],
-            other_widths: BTreeMap::new(), style_fonts, style_remap, spans, control_font,
+            other_widths: BTreeMap::new(), style_fonts, style_remap, remapped_style_fonts, spans, control_font,
         };
         for (index, font) in fonts.iter().enumerate() {
             result.ascii_widths[index] = font.ascii_widths;
@@ -156,5 +162,12 @@ impl PrintMetrics for PrintMeasure<'_> {
         let width = self.unit_width(font, value)? + if representation { 3. } else { 0. };
         let style = *self.style_remap.get(style).ok_or_else(|| io::Error::other("print style is unavailable"))?;
         Ok(PrintUnitMetrics { style, width })
+    }
+
+    fn measure_text(&mut self, style: usize, text: &str) -> io::Result<f64> {
+        if text.is_empty() { return Ok(0.); }
+        let font = *self.remapped_style_fonts.get(style)
+            .ok_or_else(|| io::Error::other("print style font is unavailable"))?;
+        self.text_width(font, text)
     }
 }

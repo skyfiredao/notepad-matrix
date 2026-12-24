@@ -118,7 +118,7 @@ pub(super) struct EditorChrome {
     p_width: f32,
     line_number_width: Option<Pixels>,
     collapsed: std::collections::BTreeMap<crate::workspace::BufferId, Vec<crate::editor::Document>>,
-    view_state: super::view_surface::ViewState,
+    pub(super) view_state: super::view_surface::ViewState,
     content_width: Pixels,
     drag: Option<(bool, f32)>,
     display: EditorDisplay,
@@ -129,6 +129,7 @@ pub(super) struct EditorChrome {
     unwrapped_horizontal_offset: Pixels,
     unwrapped_content_width: Pixels,
     rectangle_pixels: Option<(usize, Pixels)>,
+    rectangle_column: Option<(crate::editor::SelectionSet, usize)>,
     selection_drag: Option<usize>,
     observed_selections: Option<crate::editor::SelectionSet>,
     text_drag: Option<drag::SelectionDrag>,
@@ -160,6 +161,7 @@ impl EditorChrome {
     pub(super) fn clear_drag(&mut self) {
         self.drag = None;
         self.rectangle_pixels = None;
+        self.rectangle_column = None;
         self.selection_drag = None;
         self.text_drag = None;
         self.word_drag = None;
@@ -681,7 +683,8 @@ impl MatrixWindow {
         }
         let result = (|| {
             let selections = self.editor().selections();
-            let text = self.editor().display_snapshot();
+            let bytes = self.editor().document().byte_snapshot();
+            let tabs = self.editor().tab_preferences().size;
             let primary = selections.primary();
             let anchor = {
                 let first = if selections.is_rectangular() {
@@ -694,57 +697,95 @@ impl MatrixWindow {
                     primary
                 };
                 crate::editor::ColumnPosition {
-                    line: text.byte_to_line_idx(first.selection.anchor.0, LineType::LF_CR),
+                    line: bytes.line_index(first.selection.anchor.0).map_err(|error| EditError::Storage(error.to_string()))?,
                     column: self
                         .editor()
                         .document()
-                        .display_column(first.selection.anchor, 4)?
+                        .display_column(first.selection.anchor, tabs)?
                         + first.anchor_virtual,
                 }
             };
-            let line = text.byte_to_line_idx(primary.selection.head.0, LineType::LF_CR);
-            let column = self
-                .editor()
-                .document()
-                .display_column(primary.selection.head, 4)?
-                + primary.head_virtual;
+            let line = bytes.line_index(primary.selection.head.0).map_err(|error| EditError::Storage(error.to_string()))?;
+            let column = if vertical != 0 && horizontal == 0 && edge.is_none() && selections.is_rectangular() {
+                self.editor_chrome.rectangle_column
+                    .as_ref()
+                    .filter(|(saved, _)| saved == &selections)
+                    .map(|(_, col)| *col)
+                    .unwrap_or_else(|| {
+                        self.editor()
+                            .document()
+                            .display_column(primary.selection.head, tabs)
+                            .unwrap_or(0)
+                            + primary.head_virtual
+                    })
+            } else {
+                self.editor()
+                    .document()
+                    .display_column(primary.selection.head, tabs)?
+                    + primary.head_virtual
+            };
             let line = line
                 .saturating_add_signed(vertical as isize)
-                .min(text.len_lines(LineType::LF_CR).saturating_sub(1));
-            let raw = text.line(line, LineType::LF_CR).to_string();
-            let start = text.line_to_byte_idx(line, LineType::LF_CR);
-            let content = raw.trim_end_matches(['\r', '\n']);
-            let line_end = start + content.len();
+                .min(bytes.line_count().saturating_sub(1));
+            let start = bytes.line_start(line).map_err(|error| EditError::Storage(error.to_string()))?;
+            let mut line_end = start;
+            while line_end < bytes.len() && !bytes.is_line_end(line_end) {
+                line_end += 1;
+            }
             let column = if let Some(end) = edge {
                 if end {
                     self.editor()
                         .document()
-                        .display_column(ByteOffset(line_end), 4)?
+                        .display_column(ByteOffset(line_end), tabs)?
                 } else {
-                    let indentation_byte = content
-                        .char_indices()
-                        .find(|(_, ch)| !matches!(ch, ' ' | '\t'))
-                        .map_or(content.len(), |(byte, _)| byte);
+                    let mut indentation_end = start;
+                    while indentation_end < line_end && matches!(bytes.byte(indentation_end), Some(b' ' | b'\t')) {
+                        indentation_end += 1;
+                    }
                     let indentation = self
                         .editor()
                         .document()
-                        .display_column(ByteOffset(start + indentation_byte), 4)?;
-                    if primary.selection.head.0 == start + indentation_byte {
+                        .display_column(ByteOffset(indentation_end), tabs)?;
+                    if primary.selection.head.0 == indentation_end {
                         0
                     } else {
                         indentation
                     }
                 }
             } else if horizontal != 0 && primary.head_virtual == 0 {
-                if horizontal > 0 && primary.selection.head.0 == line_end {
+                if horizontal > 0 && primary.selection.head.0 >= line_end {
                     column + 1
-                } else if horizontal < 0 && primary.selection.head.0 == start {
+                } else if horizontal < 0 && primary.selection.head.0 <= start {
                     0
                 } else {
-                    let next = self
-                        .editor()
-                        .adjacent_position(primary.selection.head, horizontal > 0)?;
-                    self.editor().document().display_column(next, 4)?
+                    let pos = primary.selection.head.0.min(line_end);
+                    let next = if horizontal > 0 {
+                        let rest = bytes.slice(pos..(pos + 4).min(line_end)).map_err(|error| EditError::Storage(error.to_string()))?.to_vec();
+                        let step = match std::str::from_utf8(&rest) {
+                            Ok(s) => s.chars().next().map_or(0, char::len_utf8),
+                            Err(err) if err.valid_up_to() > 0 => std::str::from_utf8(&rest[..err.valid_up_to()])
+                                .ok()
+                                .and_then(|s| s.chars().next())
+                                .map_or(1, char::len_utf8),
+                            Err(_) => 1,
+                        };
+                        ByteOffset((pos + step).min(line_end))
+                    } else if primary.selection.head.0 > line_end {
+                        ByteOffset(line_end)
+                    } else {
+                        let prefix = bytes.slice(pos.saturating_sub(4).max(start)..pos).map_err(|error| EditError::Storage(error.to_string()))?.to_vec();
+                        let mut p = prefix.len().saturating_sub(1);
+                        while p > 0 && (prefix[p] & 0xC0) == 0x80 {
+                            p -= 1;
+                        }
+                        let step = if std::str::from_utf8(&prefix[p..]).is_ok() {
+                            prefix.len() - p
+                        } else {
+                            1
+                        };
+                        ByteOffset(pos.saturating_sub(step).max(start))
+                    };
+                    self.editor().document().display_column(next, tabs)?
                 }
             } else {
                 column.saturating_add_signed(horizontal as isize)
@@ -752,8 +793,9 @@ impl MatrixWindow {
             self.editor_mut().select_rectangle(
                 anchor,
                 crate::editor::ColumnPosition { line, column },
-                4,
+                tabs,
             )?;
+            self.editor_chrome.rectangle_column = Some((self.editor().selections(), column));
             Ok::<_, EditError>(anchor)
         })();
         self.editor_changed(result.map(|_| ()), window, cx);
@@ -767,6 +809,7 @@ impl MatrixWindow {
         if self.editor_chrome.buffer == Some(id) {
             return;
         }
+        self.clear_auto_insert_tracker();
         self.invalidate_incremental_count();
         if let Some(previous) = self.editor_chrome.buffer.replace(id) {
             self.editor_chrome.positions.insert(
@@ -2132,6 +2175,7 @@ impl MatrixWindow {
         self.dispatch_actual_first_line_edits(cx);
         self.invalidate_changed_incremental_count();
         if result.is_ok() {
+            self.sync_goto_if_visible(window, cx);
             self.restart_appearance_caret(self.pref_int("Caret.blinkRate", 500), window, cx);
             if self.workspace.smart_highlight_allowed() {
                 self.update_appearance_smart_token();
@@ -2210,8 +2254,11 @@ impl MatrixWindow {
             self.insert_editor("\t", window, cx);
             return;
         }
+        let tabs = self.editing_tab_preferences(self.workspace.active().language());
         let options = crate::text_transforms::TransformOptions {
             force_line_indent: false,
+            tab_width: tabs.size,
+            use_tabs: !tabs.spaces,
             ..Default::default()
         };
         match crate::text_transforms::session::apply_command(
@@ -3169,7 +3216,7 @@ impl MatrixWindow {
                 && event.click_count == 1
                 && !self.pref_bool("ScintillaPrimaryView.disableSelectedTextDragDrop", false)
                 && !self.editor().has_composition()
-                && self.editor().selections().ranges().iter().any(|selected| {
+                && self.editor_display_selections().ranges().iter().any(|selected| {
                     let range = selected.selection.range();
                     !selected.is_empty() && head >= range.start && head < range.end
                 })
@@ -3183,7 +3230,7 @@ impl MatrixWindow {
                 return;
             }
             let anchor = if event.modifiers.shift {
-                self.editor().selection().anchor
+                self.editor_display_selections().primary().selection.anchor
             } else {
                 head
             };
@@ -3315,9 +3362,16 @@ impl MatrixWindow {
                 if !self.batch_editing_blocked()
                     && let Some(target) = target
                 {
-                    let result = self
-                        .editor_mut()
-                        .drop_selection(target, event.modifiers.control)
+                    let source_target = self
+                        .editor()
+                        .document()
+                        .projection()
+                        .source_position(
+                            crate::byte_projection::DisplayByteOffset(target.0),
+                            crate::byte_projection::Affinity::Before,
+                        );
+                    let result = source_target
+                        .and_then(|pos| self.editor_mut().drop_selection(pos, event.modifiers.control))
                         .map(|_| ());
                     self.editor_changed(result, window, cx);
                 }
@@ -3968,6 +4022,169 @@ impl MatrixWindow {
         self.range_rectangles(caret..caret).into_iter().next()
     }
 
+    fn live_range_rectangles(
+        &self,
+        range: Range<ByteOffset>,
+        bounds: Bounds<Pixels>,
+        window: &Window,
+    ) -> Vec<Bounds<Pixels>> {
+        if self.editor_painted_revision.as_ref() == Some(&self.editor().display_revision()) {
+            return self.range_rectangles(range);
+        }
+        let text_origin = self.editor_text_origin();
+        let text_inset = self.editor_text_inset();
+        let text_width = (bounds.size.width - text_inset - px(SCROLLBAR_SIZE)).max(px(1.));
+        let layout = self.editor_layout_for_width(text_width, window);
+        let line_height = self.editor_line_height();
+        let capacity = ((f32::from(bounds.size.height)
+            - SCROLLBAR_SIZE
+            - f32::from(self.editor_vertical_padding()))
+            / f32::from(line_height))
+        .floor()
+        .max(1.) as usize;
+        let primary = self.editor_display_selections().primary();
+        let caret = primary.selection.head.0;
+        let caret_line = layout.rows.row_for_byte(caret);
+        let anchor = self.editor_chrome.top_anchor.or_else(|| {
+            self.editor_chrome
+                .layout
+                .as_ref()
+                .filter(|old| old.key.width != layout.key.width)
+                .and_then(|old| old.rows.rows().get(self.editor_top_line))
+                .map(|row| row.range.start)
+        });
+        let requested_top = if let Some(position) = &self.editor_chrome.pending_viewport {
+            layout.rows.restored_top(
+                position.first_visible_line,
+                position.wrap_offset,
+                position.wrap_count,
+                self.editor_word_wrap_enabled(),
+            )
+        } else {
+            anchor.map_or(self.editor_top_line, |byte| layout.rows.row_for_byte(byte))
+        };
+        let rows = crate::editor::visible_rows(
+            requested_top,
+            capacity,
+            if self.editor_follow_caret {
+                caret_line
+            } else {
+                requested_top
+            },
+            layout.rows.len()
+                + if self.pref_bool("ScintillaPrimaryView.scrollBeyondLastLine", true) {
+                    capacity.saturating_sub(1)
+                } else {
+                    0
+                },
+        );
+        let top_line = rows.start;
+        let mut space_width = None;
+        let get_space_width = |cache: &mut Option<Pixels>| -> Pixels {
+            *cache.get_or_insert_with(|| {
+                window
+                    .text_system()
+                    .shape_line(
+                        " ".into(),
+                        self.editor_font_size(),
+                        &[TextRun {
+                            len: 1,
+                            font: gpui::font(self.editor_font_family()),
+                            color: rgb(0x808080).into(),
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        }],
+                        None,
+                    )
+                    .width()
+            })
+        };
+        let mut horizontal_offset = if self.editor_word_wrap_enabled() {
+            px(0.)
+        } else {
+            self.editor_horizontal_offset
+        };
+        if !self.editor_word_wrap_enabled() {
+            let mut content_width = layout.content_width.get();
+            if let Some(visual) = layout.rows.rows().get(caret_line)
+                && let Ok(shape) = self.editor_row_shape(&layout, visual.logical_line, window)
+            {
+                let logical_start = layout.starts[visual.logical_line];
+                let caret_x = shape.x_for_index(caret.saturating_sub(logical_start))
+                    + if visual.last && primary.head_virtual > 0 {
+                        get_space_width(&mut space_width) * primary.head_virtual as f32
+                    } else {
+                        px(0.)
+                    };
+                content_width = content_width.max(shape.width()).max(caret_x);
+                if self.editor_follow_caret {
+                    if caret_x < horizontal_offset {
+                        horizontal_offset = caret_x;
+                    } else if caret_x - horizontal_offset >= text_width {
+                        horizontal_offset = (caret_x - text_width + px(1.)).max(px(0.));
+                    }
+                }
+            }
+            horizontal_offset = px(ScrollAxis::new(
+                0.,
+                f32::from(content_width) + 1.,
+                f32::from(text_width),
+                f32::from(horizontal_offset),
+            )
+            .clamped_offset());
+        }
+        let mut rectangles = Vec::new();
+        for index in rows {
+            if index >= layout.rows.len() {
+                break;
+            }
+            let top = bounds.top() + self.editor_text_top() + line_height * (index - top_line) as f32;
+            if top >= bounds.bottom() {
+                break;
+            }
+            let visual = &layout.rows.rows()[index];
+            let line_start = visual.range.start;
+            let line_end = visual.range.end;
+            let owns_caret = range.start.0 >= line_start
+                && (range.start.0 < line_end || (visual.last && range.start.0 <= line_end));
+            if (range.is_empty() && !owns_caret)
+                || (!range.is_empty()
+                    && (range.end.0 <= line_start
+                        || range.start.0 > line_end
+                        || (!visual.last && range.start.0 == line_end)))
+            {
+                continue;
+            }
+            let Ok(shape) = self.editor_row_shape(&layout, visual.logical_line, window) else {
+                continue;
+            };
+            let logical_start = layout.starts[visual.logical_line];
+            let fragment_x = shape.x_for_index(line_start - logical_start);
+            let origin_x = bounds.left() + text_origin + px(visual.indent) - fragment_x - horizontal_offset;
+            let start = range.start.0.max(line_start).min(line_end);
+            let end = range.end.0.min(line_end).max(line_start);
+            let x_for = |byte: usize| {
+                if visual.last && byte > line_end {
+                    shape.width()
+                } else {
+                    shape.x_for_index(byte.saturating_sub(logical_start))
+                }
+            };
+            let virtual_space =
+                if range.is_empty() && range.start == primary.selection.head && visual.last && primary.head_virtual > 0 {
+                    get_space_width(&mut space_width) * primary.head_virtual as f32
+                } else {
+                    px(0.)
+                };
+            rectangles.push(Bounds::new(
+                point(origin_x + x_for(start) + virtual_space, top),
+                size((x_for(end) - x_for(start)).max(px(1.)), line_height),
+            ));
+        }
+        rectangles
+    }
+
     fn range_rectangles(&self, range: Range<ByteOffset>) -> Vec<Bounds<Pixels>> {
         if self.editor_painted_revision.as_ref() != Some(&self.editor().display_revision()) {
             return Vec::new();
@@ -4190,23 +4407,23 @@ impl EntityInputHandler for MatrixWindow {
     fn bounds_for_range(
         &mut self,
         range: Range<usize>,
-        _: Bounds<Pixels>,
-        _: &mut Window,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let range = byte_range(&self.editor().display_snapshot(), range).ok()?;
-        self.range_rectangles(range).into_iter().next()
+        self.live_range_rectangles(range, bounds, window).into_iter().next()
     }
 
     fn selection_bounds_for_range(
         &mut self,
         range: Range<usize>,
-        _: Bounds<Pixels>,
-        _: &mut Window,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
         _: &mut Context<Self>,
     ) -> Vec<Bounds<Pixels>> {
         byte_range(&self.editor().display_snapshot(), range)
-            .map(|range| self.range_rectangles(range))
+            .map(|range| self.live_range_rectangles(range, bounds, window))
             .unwrap_or_default()
     }
 

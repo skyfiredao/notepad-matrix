@@ -29,6 +29,8 @@ impl MatrixWindow {
         }
         self.menu_input(MenuEvent::Dismiss, window, cx);
         let snapshot = self.editor().display_snapshot();
+        let raw_bytes = self.editor().document().byte_snapshot();
+        let selections = self.editor().selections();
         let mut description = String::new();
         if let Some(file) = self.disk_file()
             && let Ok(metadata) = std::fs::metadata(file.path())
@@ -48,9 +50,10 @@ impl MatrixWindow {
                     .unwrap_or_default(),
             ));
         }
-        match crate::status::summarize(
+        match crate::status::summarize_selections(
             &snapshot,
-            self.editor().selection(),
+            &raw_bytes,
+            &selections,
             self.workspace.active().format(),
             self.editor().line_ending(),
         ) {

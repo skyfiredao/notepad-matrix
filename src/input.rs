@@ -210,8 +210,8 @@ impl EditorSession {
     }
 
     pub fn clipboard_text(&self) -> Result<crate::clipboard::ClipboardText, EditError> {
-        let text = self.display_snapshot();
-        if !self.has_composition()
+        let composing = self.has_composition();
+        if !composing
             || self
                 .active_composition()
                 .is_some_and(|composition| composition.inline.is_some())
@@ -223,11 +223,18 @@ impl EditorSession {
                     ranges.sort_by_key(|range| range.selection.range().start);
                 }
                 let mut copied = String::new();
-                let bytes = self.display_byte_snapshot();
-                let projection = crate::byte_projection::ByteProjection::from_bytes(&bytes);
+                let bytes = if composing {
+                    self.display_byte_snapshot()
+                } else {
+                    self.document.byte_snapshot()
+                };
+                let projection = composing.then(|| crate::byte_projection::ByteProjection::from_bytes(&bytes));
                 for range in &ranges {
-                    let range = if self.has_composition() { projection.source_selection(range.selection)?.range() }
-                        else { range.selection.range() };
+                    let range = if let Some(projection) = &projection {
+                        projection.source_selection(range.selection)?.range()
+                    } else {
+                        range.selection.range()
+                    };
                     let selected = bytes.slice(range.start.0..range.end.0)
                         .map_err(|error| EditError::Storage(error.to_string()))?;
                     copied.push_str(&String::from_utf8_lossy(&selected.to_vec()));
@@ -242,7 +249,7 @@ impl EditorSession {
             }
         }
         let selection = self.selection();
-        if !self.has_composition() {
+        if !composing {
             let bytes = self.document.byte_snapshot();
             let row = bytes.line_index(selection.head.0).map_err(|error| EditError::Storage(error.to_string()))?;
             let start = bytes.line_start(row).map_err(|error| EditError::Storage(error.to_string()))?;
@@ -256,6 +263,7 @@ impl EditorSession {
                 line_copy: true,
             });
         }
+        let text = self.display_snapshot();
         if !selection.range().is_empty() {
             let range = selection.range();
             return Ok(crate::clipboard::ClipboardText {
@@ -396,8 +404,21 @@ impl EditorSession {
         in_selection: bool,
     ) -> ReplaceAllOutcome {
         let mut last_target = None;
-        let result = self.replace_all_literal_scoped_pipeline(query, replacement, options, backwards, in_selection, &mut last_target);
+        let result = self
+            .replace_all_literal_scoped_pipeline(query, replacement, options, backwards, in_selection, &mut last_target, None)
+            .map(|count| count.unwrap_or(0));
         ReplaceAllOutcome { result, last_target }
+    }
+
+    pub fn replace_all_literal_cancellable(
+        &mut self,
+        query: &str,
+        replacement: &str,
+        options: crate::search::LiteralOptions,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Option<usize>, crate::search::ReplaceError> {
+        let mut last_target = None;
+        self.replace_all_literal_scoped_pipeline(query, replacement, options, false, false, &mut last_target, Some(cancel))
     }
 
     fn replace_all_literal_scoped_pipeline(
@@ -408,7 +429,8 @@ impl EditorSession {
         backwards: bool,
         in_selection: bool,
         last_target: &mut Option<Range<i128>>,
-    ) -> Result<usize, crate::search::ReplaceError> {
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Option<usize>, crate::search::ReplaceError> {
         if self.has_composition() {
             return Err(EditError::UnsupportedComposition.into());
         }
@@ -416,9 +438,9 @@ impl EditorSession {
             return Err(EditError::ReadOnly.into());
         }
         if !matches!(options.mode, crate::search::SearchMode::Regex { .. }) {
-            return self.replace_all_plain(query, replacement, options, backwards, in_selection, last_target);
+            return self.replace_all_plain(query, replacement, options, backwards, in_selection, last_target, cancel);
         }
-        if query.split('\0').next().unwrap_or_default().is_empty() { return Ok(0); }
+        if query.split('\0').next().unwrap_or_default().is_empty() { return Ok(Some(0)); }
         let mut selections = self.document.selections();
         let mut candidate = self.document.byte_snapshot();
         let scope = crate::search::literal_scope_bytes(
@@ -428,7 +450,7 @@ impl EditorSession {
             backwards,
             in_selection,
         )?;
-        if scope.is_empty() { return Ok(0); }
+        if scope.is_empty() { return Ok(Some(0)); }
         let selected_start = scope.start;
         let mut start = scope.start;
         let mut end = scope.end;
@@ -446,6 +468,9 @@ impl EditorSession {
         let mut count = 0;
         let mut search_error = None;
         while start <= end {
+            if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
+                return Ok(None);
+            }
             let found = match crate::search::regex_replacement_in_bytes_with_target(&matcher,
                 &candidate, replacement, start..end, &mut regex_state, last_target) {
                 Ok(found) => found,
@@ -464,9 +489,13 @@ impl EditorSession {
             count += 1;
             if reached_end { break; }
         }
+        if let Some(error) = search_error {
+            *last_target = None;
+            return Err(error.into());
+        }
         if count == 0 {
             self.document.set_regex_state(regex_state);
-            return search_error.map_or(Ok(0), |error| Err(error.into()));
+            return Ok(Some(0));
         }
         if in_selection {
             selections = SelectionSet::single(Selection {
@@ -479,7 +508,7 @@ impl EditorSession {
             .commit_prepared_bytes(candidate, selections, line_edits)?;
         self.document.set_regex_state(regex_state);
         self.invalidate_display();
-        search_error.map_or(Ok(count), |error| Err(error.into()))
+        Ok(Some(count))
     }
 
     fn replace_all_plain(
@@ -490,9 +519,10 @@ impl EditorSession {
         backwards: bool,
         in_selection: bool,
         last_target: &mut Option<Range<i128>>,
-    ) -> Result<usize, crate::search::ReplaceError> {
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Option<usize>, crate::search::ReplaceError> {
         let query = options.mode.decode(query);
-        if query.is_empty() { return Ok(0); }
+        if query.is_empty() { return Ok(Some(0)); }
         let replacement = options.mode.decode(replacement);
         let mut bytes = self.document.byte_snapshot();
         let mut selections = self.document.selections();
@@ -507,6 +537,9 @@ impl EditorSession {
         let mut edits = crate::editor::LineEdits::default();
         let mut count = 0;
         while let Some(range) = {
+            if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
+                return Ok(None);
+            }
             if scope.start != scope.end { *last_target = Some(start as i128..end as i128); }
             bytes.find_literal_bytes(
             query.as_bytes(), start, end, options.match_case, options.whole_word, false,
@@ -524,14 +557,14 @@ impl EditorSession {
             count += 1;
             if reached_end { break; }
         }
-        if count == 0 { return Ok(0); }
+        if count == 0 { return Ok(Some(0)); }
         edits.suppress_current_modification_notifications();
         if in_selection {
             selections = SelectionSet::single(Selection { anchor: ByteOffset(original_start), head: ByteOffset(end) });
         }
         self.document.commit_prepared_bytes(bytes, selections, edits)?;
         self.invalidate_display();
-        Ok(count)
+        Ok(Some(count))
     }
 
     pub fn paste_clipboard(
@@ -650,23 +683,13 @@ impl EditorSession {
         if self.document.is_read_only() {
             return Err(EditError::ReadOnly);
         }
-        let rebase = |position: ByteOffset| {
-            ByteOffset(if position.0 <= start {
-                position.0
-            } else if position.0 >= end {
-                position.0 - (end - start)
-            } else {
-                start
-            })
-        };
-        let mapped = Selection {
-            anchor: rebase(selection.anchor),
-            head: rebase(selection.head),
-        };
+        let mut selections = self.document.selections();
+        selections.map_edit(start, end - start, 0);
+        selections.deduplicate();
         let mut candidate = text;
         let mut line_edits = crate::editor::LineEdits::default();
         line_edits.change_bytes(&mut candidate, start..end, &[])?;
-        self.document.commit_prepared_bytes(candidate, SelectionSet::single(mapped), line_edits)?;
+        self.document.commit_prepared_bytes(candidate, selections, line_edits)?;
         self.invalidate_display();
         Ok(())
     }
@@ -1125,25 +1148,114 @@ impl EditorSession {
         self.delete_character(false)
     }
 
+    pub fn paste_raw_bytes(&mut self, inserted: &[u8], line_copy: bool) -> Result<(), EditError> {
+        if self.is_read_only() {
+            return Err(EditError::ReadOnly);
+        }
+        self.commit_composition()?;
+        let original = self.document.selections();
+        if line_copy && original.ranges().len() == 1 && original.primary().is_empty() {
+            let mut candidate = self.document.byte_snapshot();
+            let mut edits = crate::editor::LineEdits::default();
+            let primary = original.primary();
+            let position = primary.selection.head.0;
+            let line = candidate.line_index(position).map_err(|error| EditError::Storage(error.to_string()))?;
+            let start = candidate.line_start(line).map_err(|error| EditError::Storage(error.to_string()))?;
+            edits.change_bytes(&mut candidate, start..start, inserted)?;
+            let caret = ByteOffset(position + inserted.len());
+            let mut new_range = SelectionRange::from(Selection { anchor: caret, head: caret });
+            new_range.anchor_virtual = primary.anchor_virtual;
+            new_range.head_virtual = primary.head_virtual;
+            let new_selections = SelectionSet::from_parts(vec![new_range], 0, false)?;
+            self.document.commit_prepared_bytes(candidate, new_selections, edits)?;
+            self.invalidate_display();
+            return Ok(());
+        }
+        self.document.replace_selections_bytes(inserted)?;
+        self.invalidate_display();
+        Ok(())
+    }
+
     pub fn backspace(&mut self) -> Result<(), EditError> {
         if self.tabs.backspace_unindent && !self.has_composition() && !self.is_read_only() {
             let original = self.selections();
-            let bytes = self.document.byte_snapshot();
-            let mut ranges = original.ranges().to_vec();
-            let mut changed = false;
-            for range in &mut ranges {
-                if !range.is_empty() { continue; }
-                let position = range.selection.head.0;
-                let line = bytes.line_index(position).map_err(|error| EditError::Storage(error.to_string()))?;
-                let start = bytes.line_start(line).map_err(|error| EditError::Storage(error.to_string()))?;
-                if position == start || !(start..position).all(|at| matches!(bytes.byte(at), Some(b' ' | b'\t'))) { continue; }
-                let column = bytes.column(position, self.tabs.size).map_err(|error| EditError::Storage(error.to_string()))?;
-                let target = column.saturating_sub(1) / self.tabs.size * self.tabs.size;
-                let anchor = bytes.find_column(line, target, self.tabs.size).map_err(|error| EditError::Storage(error.to_string()))?;
-                range.selection.anchor = ByteOffset(anchor);
-                changed |= anchor != position;
+            if original.ranges().iter().all(|range| range.is_empty()) {
+                let bytes = self.document.byte_snapshot();
+                let rectangular = original.is_rectangular();
+                let mut spans: Vec<(usize, usize)> = Vec::new();
+                let mut next_virtual: Vec<usize> = Vec::with_capacity(original.ranges().len());
+                let mut any_unindent = false;
+                for range in original.ranges() {
+                    if range.head_virtual > 0 {
+                        next_virtual.push(range.head_virtual - 1);
+                        continue;
+                    }
+                    next_virtual.push(0);
+                    let position = range.selection.head.0;
+                    let line = bytes.line_index(position).map_err(|error| EditError::Storage(error.to_string()))?;
+                    let start = bytes.line_start(line).map_err(|error| EditError::Storage(error.to_string()))?;
+                    if position > start && (start..position).all(|at| matches!(bytes.byte(at), Some(b' ' | b'\t'))) {
+                        let mut indent_end = position;
+                        while indent_end < bytes.len() && matches!(bytes.byte(indent_end), Some(b' ' | b'\t')) {
+                            indent_end += 1;
+                        }
+                        let indent = bytes.column(indent_end, self.tabs.size).map_err(|error| EditError::Storage(error.to_string()))?;
+                        let target = indent.saturating_sub(1) / self.tabs.size * self.tabs.size;
+                        let anchor = bytes.find_column(line, target, self.tabs.size).map_err(|error| EditError::Storage(error.to_string()))?;
+                        if anchor < indent_end {
+                            any_unindent = true;
+                            spans.push((anchor, indent_end));
+                            continue;
+                        }
+                    }
+                    if rectangular && position == start {
+                        continue;
+                    }
+                    if position > 0 {
+                        let prev = if bytes.byte(position - 1) == Some(b'\n') && position >= 2 && bytes.byte(position - 2) == Some(b'\r') {
+                            position - 2
+                        } else {
+                            let prefix = bytes.slice(position.saturating_sub(4)..position).map_err(|error| EditError::Storage(error.to_string()))?.to_vec();
+                            let mut p = prefix.len().saturating_sub(1);
+                            while p > 0 && (prefix[p] & 0xC0) == 0x80 {
+                                p -= 1;
+                            }
+                            let step = if std::str::from_utf8(&prefix[p..]).is_ok() { prefix.len() - p } else { 1 };
+                            position.saturating_sub(step)
+                        };
+                        spans.push((prev, position));
+                    }
+                }
+                if any_unindent {
+                    let mut candidate = bytes;
+                    let mut edits = crate::editor::LineEdits::default();
+                    spans.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+                    let mut merged: Vec<(usize, usize)> = Vec::new();
+                    for (start, end) in spans {
+                        if start == end { continue; }
+                        if let Some(last) = merged.last_mut() && end >= last.0 {
+                            last.0 = last.0.min(start);
+                            last.1 = last.1.max(end);
+                        } else {
+                            merged.push((start, end));
+                        }
+                    }
+                    let mut new_ranges = original.ranges().to_vec();
+                    for (range, virt) in new_ranges.iter_mut().zip(next_virtual) {
+                        range.anchor_virtual = virt;
+                        range.head_virtual = virt;
+                    }
+                    let mut new_selections = SelectionSet::from_parts(new_ranges, original.primary_index(), rectangular)?;
+                    for (start, end) in merged {
+                        edits.change_bytes(&mut candidate, start..end, &[])?;
+                        new_selections.map_edit(start, end - start, 0);
+                    }
+                    new_selections.deduplicate();
+                    self.document.commit_prepared_bytes(candidate, new_selections, edits)?;
+                    self.invalidate_display();
+                    return Ok(());
+                }
             }
-            if changed { self.set_selections(SelectionSet::from_parts(ranges, original.primary_index(), original.is_rectangular())?)?; }
         }
         self.delete_character(true)
     }

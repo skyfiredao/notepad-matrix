@@ -207,7 +207,7 @@ impl PanelLayout {
     }
 
     pub fn dock(&mut self, id: PanelId, side: DockSide, order: usize) {
-        let mut neighbors = self.docked(side);
+        let mut neighbors = self.docked_all(side);
         neighbors.retain(|other| *other != id);
         neighbors.insert(order.min(neighbors.len()), id);
         for (index, neighbor) in neighbors.into_iter().enumerate() {
@@ -247,6 +247,15 @@ impl PanelLayout {
         }
         self.update(id, |panel| panel.size = size);
         Ok(())
+    }
+
+    fn docked_all(&self, side: DockSide) -> Vec<PanelId> {
+        let mut panels: Vec<_> = PanelId::ALL
+            .into_iter()
+            .filter(|id| self.panel(*id).placement == Placement::Docked(side))
+            .collect();
+        panels.sort_by_key(|id| (self.panel(*id).order, *id));
+        panels
     }
 
     pub fn docked(&self, side: DockSide) -> Vec<PanelId> {

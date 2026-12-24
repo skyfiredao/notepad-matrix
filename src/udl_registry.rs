@@ -329,6 +329,15 @@ impl UdlRegistry {
             Ok(())
         })
     }
+    pub fn rollback_imported(&mut self, ids: &[u64], import_revision: u64, previous_revision: u64) {
+        for id in ids {
+            self.entries.remove(id);
+        }
+        if self.revision == import_revision {
+            self.revision = previous_revision;
+        }
+    }
+
     pub fn remove(&mut self, id: u64) -> io::Result<()> {
         if id == 0 || !self.entries.contains_key(&id) {
             return Err(invalid("Select a named language to remove"));

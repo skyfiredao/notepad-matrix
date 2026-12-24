@@ -42,11 +42,12 @@ impl Drop for OpenLaunchCompletion {
 }
 
 fn matches_configured_extension(path: &std::path::Path, extension: &str) -> bool {
-    if extension.is_empty() { return false; }
-    let configured = if extension.starts_with('.') { extension.to_owned() } else { format!(".{extension}") };
+    let trimmed = extension.trim().trim_start_matches('.');
+    if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains('\0') { return false; }
+    let configured = format!(".{}", trimmed.to_lowercase());
     let Some(filename) = path.file_name().and_then(|name| name.to_str()) else { return false; };
-    let Some(dot) = filename.rfind('.') else { return false; };
-    filename[dot..].to_lowercase() == configured.to_lowercase()
+    let lower = filename.to_lowercase();
+    lower.ends_with(&configured)
 }
 
 fn expanded_directory(value: &str) -> PathBuf {
@@ -339,7 +340,7 @@ impl MatrixWindow {
         self.request_close(window, cx);
     }
 
-    fn cancel_native_quit(&mut self) {
+    pub(super) fn cancel_native_quit(&mut self) {
         self.close_all_answer = None;
         self.application_quit_pending = false;
         if let Some(control) = &self.native_quit {
@@ -523,6 +524,15 @@ impl MatrixWindow {
                 continue;
             }
             self.start_save(false, window, cx);
+            if !self.file_busy {
+                let message = self
+                    .editor_error
+                    .as_ref()
+                    .map(|error| error.render(&self.native_locale()))
+                    .unwrap_or_else(|| format!("Could not save buffer {}", id.0));
+                self.save_all_errors.push(message);
+                continue;
+            }
             return;
         }
         self.finish_save_all(window, cx);
@@ -757,12 +767,21 @@ impl MatrixWindow {
     }
 
     pub(super) fn start_open_paths(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_open_paths_with_launch(paths, None, window, cx);
+        self.start_open_paths_internal(paths, None, true, window, cx);
+    }
+
+    pub(super) fn start_open_document_paths(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_open_paths_internal(paths, None, false, window, cx);
     }
 
     pub(super) fn file_open_sequence_pending(&self) -> bool { self.file_prompt.open_sequence_pending }
 
     pub(super) fn start_open_paths_with_launch(&mut self, paths: Vec<PathBuf>, launch: Option<crate::launch::LaunchOptions>, window: &mut Window, cx: &mut Context<Self>) {
+        let allow_special_extensions = !launch.as_ref().is_some_and(|options| options.open_as_document);
+        self.start_open_paths_internal(paths, launch, allow_special_extensions, window, cx);
+    }
+
+    fn start_open_paths_internal(&mut self, paths: Vec<PathBuf>, launch: Option<crate::launch::LaunchOptions>, allow_special_extensions: bool, window: &mut Window, cx: &mut Context<Self>) {
         let completion = OpenLaunchCompletion(launch.clone());
         if matrix_surface::locked() { self.complete_file_preferences_startup(window, cx); return; }
         if paths.is_empty() || self.macro_interaction_blocked() || self.reload_target.is_some()
@@ -779,8 +798,16 @@ impl MatrixWindow {
             self.complete_file_preferences_startup(window, cx);
             return;
         }
-        let session_extension = settings["sessionExt"].as_str().unwrap_or("").to_owned();
-        let workspace_extension = settings["workspaceExt"].as_str().unwrap_or("").to_owned();
+        let session_extension = if allow_special_extensions {
+            settings["sessionExt"].as_str().unwrap_or("").to_owned()
+        } else {
+            String::new()
+        };
+        let workspace_extension = if allow_special_extensions {
+            settings["workspaceExt"].as_str().unwrap_or("").to_owned()
+        } else {
+            String::new()
+        };
         let suppress_warning = settings["largeFileRestriction"]["suppress2GBWarning"].as_bool().unwrap_or(false);
         let existing_paths = self.workspace.buffers().iter().filter_map(|buffer| {
             buffer.disk_file.as_ref().filter(|file| !file.is_placeholder()).map(|file| file.path().to_path_buf())
@@ -807,6 +834,7 @@ impl MatrixWindow {
                         if !view.cancel_view_composition(window, cx) { return Err(io::Error::other("could not cancel composition before opening a file")); }
                         view.workspace.activate(id).map_err(|error| io::Error::other(error.to_string()))?;
                         if let Some(language) = launch.as_ref().map(|options| options.resolved_language(&view.workspace)).transpose()?.flatten() { view.workspace.active_mut().set_language(language); }
+                        if let Some(options) = &launch { view.apply_launch_document_position(options)?; }
                         view.initialize_active_change_history();
                         Ok(true)
                     }) {
@@ -883,6 +911,7 @@ impl MatrixWindow {
                                     && let Some(buffer) = view.workspace.buffers_mut().find(|buffer| buffer.id() == id) {
                                     buffer.set_language(crate::syntax::Language::Builtin(language));
                                 }
+                                if let Some(options) = &launch { view.apply_launch_document_position(options)?; }
                                 view.initialize_active_change_history();
                                 Ok(true)
                             }
@@ -931,6 +960,7 @@ impl MatrixWindow {
                         Ok(true) => {
                             let applied = match view.update_in(cx, |view, _, _| {
                                 if let Some(language) = launch.as_ref().map(|options| options.resolved_language(&view.workspace)).transpose()?.flatten() { view.workspace.active_mut().set_language(language); }
+                                if let Some(options) = &launch { view.apply_launch_document_position(options)?; }
                                 Ok::<_, io::Error>(())
                             }) {
                                 Ok(result) => result,
@@ -952,10 +982,6 @@ impl MatrixWindow {
                 view.file_prompt.open_sequence_pending = false;
                 view.workspace.refresh_udl_metadata();
                 if opened {
-                    if let Some(options) = &launch
-                        && let Err(error) = view.apply_launch_document_position(options) {
-                        errors.push(error.to_string());
-                    }
                     view.reset_active_view(window, cx);
                     if launch.as_ref().is_some_and(|options| options.line.is_some() || options.column.is_some()) { view.editor_follow_caret = true; }
                     view.update_file_prompt_directory();
@@ -1043,7 +1069,7 @@ impl MatrixWindow {
         for id in self.workspace.dirty_buffers() {
             if self.close_discarded.contains(&id) { continue; }
             if let Some(recovery) = snapshot {
-                if recovery.has_buffer_backup(id)? { continue; }
+                if recovery.has_buffer_backup(&self.workspace, id)? { continue; }
             }
             pending.push(id);
         }
@@ -1321,6 +1347,7 @@ impl MatrixWindow {
             return;
         }
         if let Some(id) = self.close_target.take() {
+            self.close_after_save = false;
             self.close_specific_buffer(
                 id,
                 crate::workspace::CloseDisposition::DiscardConfirmed,
@@ -1329,6 +1356,7 @@ impl MatrixWindow {
             );
             return;
         }
+        self.close_after_save = false;
         self.close_discarded.insert(self.workspace.active().id());
         self.request_close(window, cx);
     }
@@ -1344,6 +1372,7 @@ impl MatrixWindow {
             return;
         }
         self.close_dialog = false;
+        self.cancel_window_manager_batch();
         self.cancel_native_quit();
         if self.conditional_close.is_some() {
             self.finish_close_batch(true, window, cx);
@@ -1371,6 +1400,9 @@ impl MatrixWindow {
         }
         self.close_after_save = true;
         self.start_save(false, window, cx);
+        if !self.file_busy {
+            self.close_after_save = false;
+        }
         if self.conditional_close.is_some() && !self.file_busy {
             self.finish_close_batch(true, window, cx);
         } else if self.close_all_answer.is_some() && !self.file_busy {
@@ -1480,10 +1512,15 @@ impl MatrixWindow {
             .iter()
             .filter(|buffer| buffer.id() != active_id)
             .filter_map(|buffer| {
-                buffer
-                    .disk_file
-                    .as_ref()
-                    .map(|file| (buffer.id(), file.path().to_path_buf()))
+                buffer.disk_file.as_ref().map(|file| {
+                    (
+                        buffer.id(),
+                        file.path().to_path_buf(),
+                        (!file.is_placeholder())
+                            .then(|| file.identity().filter(|id| *id != (0, 0)))
+                            .flatten(),
+                    )
+                })
             })
             .collect::<Vec<_>>();
         let format = intent.format();
@@ -1516,9 +1553,14 @@ impl MatrixWindow {
         self.file_busy = true;
         cx.notify();
         cx.spawn_in(window, async move |view, cx| {
+            let mut existed_at_selection = false;
             let selected = if let Some(prompt) = prompt {
                 match prompt.await {
                     Ok(result) => {
+                        existed_at_selection = result
+                            .selection
+                            .as_ref()
+                            .is_some_and(|path| std::fs::symlink_metadata(path).is_ok());
                         match view.update_in(cx, |view, _, cx| {
                             if let Err(error) = view.remember_file_prompt_directory(result.directory.as_deref()) {
                                 view.notify_editor_error(format!("无法记住文件保存目录：{error}"), cx);
@@ -1564,9 +1606,42 @@ impl MatrixWindow {
                                     Ok(path) => path,
                                     Err(error) => return (None, Err(error)),
                                 };
-                                if let Some((id, _)) =
-                                    other_paths.iter().find(|(_, opened)| *opened == resolved)
-                                {
+                                #[cfg(unix)]
+                                let target_identity = {
+                                    use std::os::unix::fs::MetadataExt;
+                                    std::fs::metadata(&resolved)
+                                        .ok()
+                                        .map(|meta| (meta.dev(), meta.ino()))
+                                };
+                                #[cfg(not(unix))]
+                                let target_identity: Option<(u64, u64)> = None;
+                                let conflict = other_paths.iter().find(|(_, opened, identity)| {
+                                    if *opened == resolved
+                                        || resolve_save_target(opened).ok().as_ref() == Some(&resolved)
+                                    {
+                                        return true;
+                                    }
+                                    let Some(target_id) = target_identity else {
+                                        return false;
+                                    };
+                                    #[cfg(unix)]
+                                    {
+                                        use std::os::unix::fs::MetadataExt;
+                                        match std::fs::metadata(opened) {
+                                            Ok(meta) => return (meta.dev(), meta.ino()) == target_id,
+                                            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                                                return false;
+                                            }
+                                            Err(_) => return *identity == Some(target_id),
+                                        }
+                                    }
+                                    #[cfg(not(unix))]
+                                    {
+                                        let _ = (target_id, identity);
+                                        false
+                                    }
+                                });
+                                if let Some((id, _, _)) = conflict {
                                     return (
                                         Some(*id),
                                         Err(io::Error::other(
@@ -1581,7 +1656,11 @@ impl MatrixWindow {
                                     &writing,
                                     format,
                                     byte_code_page,
-                                    OverwritePolicy::Confirmed,
+                                    if existed_at_selection {
+                                        OverwritePolicy::Confirmed
+                                    } else {
+                                        OverwritePolicy::Refuse
+                                    },
                                 )
                             } else if let Some(file) = original {
                                 file.save_with_byte_format(&writing, format, byte_code_page)

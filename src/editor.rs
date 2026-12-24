@@ -1669,6 +1669,10 @@ impl Document {
         self.replace_evolving_selections(text, false, false)
     }
 
+    pub(crate) fn replace_selections_bytes(&mut self, bytes: &[u8]) -> Result<(), EditError> {
+        self.replace_evolving_bytes(bytes, false, false)
+    }
+
     pub(crate) fn type_character(&mut self, ch: char, overwrite: bool) -> Result<(), EditError> {
         let mut encoded = [0; 4];
         self.replace_evolving_selections(ch.encode_utf8(&mut encoded), overwrite, true)

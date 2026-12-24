@@ -201,7 +201,7 @@ impl MatrixWindow {
         if ranges.is_empty() || length == 0 { return None; }
         let run = |position| indicator_run(&ranges, length, position);
         let (mut inside, mut start, mut end) = run(self.editor().document().selection().head.0);
-        if start == 0 && end == length - 1 { return None; }
+        if start == 0 && end >= length { return None; }
         let next_position = if backwards {
             if start == 0 { (inside, start, _) = run(length - 1); }
             if inside {
@@ -242,28 +242,41 @@ impl MatrixWindow {
                 Ok(raw) => raw.to_vec(),
                 Err(error) => { self.notify_editor_error(error.to_string(), cx); return; }
             };
-            let raw = &raw[..raw.iter().position(|&byte| byte == 0).unwrap_or(raw.len())];
-            fragments.push((range.start, String::from_utf8_lossy(raw).into_owned()));
+            fragments.push((range.start, raw));
         }
         if id == 43060 {
-            fragments.sort_by(|left, right| left.0.cmp(&right.0)
-                .then_with(|| left.1.encode_utf16().cmp(right.1.encode_utf16())));
+            fragments.sort_by(|left, right| {
+                left.0.cmp(&right.0).then_with(|| {
+                    String::from_utf8_lossy(&left.1)
+                        .encode_utf16()
+                        .cmp(String::from_utf8_lossy(&right.1).encode_utf16())
+                })
+            });
         }
-        let fragments: Vec<_> = fragments.into_iter().map(|(_, text)| text).collect();
+        let fragments: Vec<_> = fragments.into_iter().map(|(_, raw)| raw).collect();
         if fragments.is_empty() {
             return;
         }
-        let delimiter =
-            if fragments.len() > 1 && fragments.iter().any(|text| text.contains(['\r', '\n'])) {
-                "\r\n----\r\n"
-            } else {
-                "\r\n"
-            };
-        let mut copied = fragments.join(delimiter);
-        if fragments.len() > 1 {
-            copied.push_str("\r\n");
+        let delimiter: &[u8] = if fragments.len() > 1
+            && fragments.iter().any(|raw| raw.iter().any(|&byte| byte == b'\r' || byte == b'\n'))
+        {
+            b"\r\n----\r\n"
+        } else {
+            b"\r\n"
+        };
+        let mut copied = Vec::new();
+        for (index, fragment) in fragments.iter().enumerate() {
+            if index > 0 {
+                copied.extend_from_slice(delimiter);
+            }
+            copied.extend_from_slice(fragment);
         }
-        clipboard_surface::write_text(copied, cx);
+        if fragments.len() > 1 {
+            copied.extend_from_slice(b"\r\n");
+        }
+        if let Err(error) = clipboard_surface::write_raw_bytes(&copied, false, cx) {
+            self.notify_editor_error(error.to_string(), cx);
+        }
     }
 
     pub(super) fn mark_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -298,13 +311,13 @@ impl MatrixWindow {
                 return;
             }
         };
-        if self.mark_purge && !query.is_empty() && !scope.is_empty() { self.clear_find_marks(window, cx); }
         let mut regex_state = self.editor().document().regex_state();
         let matches = if query.is_empty() || scope.is_empty() { Ok(Vec::new()) }
-            else { crate::search::literal_ranges_in_bytes_with_state(&bytes, &query, scope, self.find_options, &mut regex_state) };
+            else { crate::search::literal_ranges_in_bytes_with_state(&bytes, &query, scope.clone(), self.find_options, &mut regex_state) };
         self.editor_mut().document_mut().set_regex_state(regex_state);
         match matches {
             Ok(ranges) => {
+                if self.mark_purge && !query.is_empty() && !scope.is_empty() { self.clear_find_marks(window, cx); }
                 let count = ranges.len();
                 let empty_string_found = ranges.iter().any(|range| range.is_empty());
                 if self.mark_bookmark {

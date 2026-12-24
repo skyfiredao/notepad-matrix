@@ -147,20 +147,25 @@ pub fn serialize_builtin_definition_html(
     profile: &StyleAppearance,
     zoom_delta: i32,
 ) -> Result<String, HtmlExportError> {
+    serialize_builtin_definition_html_with_resolver(text, definition, tab_width, |style_id| {
+        crate::builtin_language::style_appearance(definition, style_id, dark, profile, zoom_delta)
+    })
+}
+
+pub fn serialize_builtin_definition_html_with_resolver(
+    text: &str,
+    definition: &crate::languages::LanguageDefinition,
+    tab_width: usize,
+    resolve: impl Fn(u16) -> StyleAppearance,
+) -> Result<String, HtmlExportError> {
     crate::builtin_language::validate_definition(definition)
         .map_err(|error| HtmlExportError::Builtin(error.to_string()))?;
     let lexed = crate::lexers::lex(text, definition)
         .map_err(|error| HtmlExportError::Builtin(error.to_string()))?;
-    let default =
-        crate::builtin_language::style_appearance(definition, 0, dark, profile, zoom_delta);
+    let default = resolve(0);
     let mut appearances = std::collections::BTreeMap::from([(0, default.clone())]);
     for style in &definition.styles {
-        appearances.insert(
-            style.id,
-            crate::builtin_language::style_appearance(
-                definition, style.id, dark, profile, zoom_delta,
-            ),
-        );
+        appearances.insert(style.id, resolve(style.id));
     }
     let mut covered = 0;
     let mut spans = Vec::with_capacity(lexed.spans.len());
@@ -177,11 +182,7 @@ pub fn serialize_builtin_definition_html(
             )));
         }
         covered = span.range.end;
-        appearances.entry(span.style).or_insert_with(|| {
-            crate::builtin_language::style_appearance(
-                definition, span.style, dark, profile, zoom_delta,
-            )
-        });
+        appearances.entry(span.style).or_insert_with(|| resolve(span.style));
         spans.push(ExportSpan {
             range: span.range,
             style: span.style,
@@ -381,7 +382,7 @@ fn serialize_styled(
             ch if ch < ' ' => column += 1,
             ch => {
                 html.push(ch);
-                column += ch.len_utf8();
+                column += 1;
             }
         }
     }

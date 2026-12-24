@@ -163,12 +163,33 @@ impl MatrixWindow {
                     ));
                 }
                 if entries != &self.search_history.persisted[field.index()] {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        "search history changed by another window or process",
-                    ));
+                    let limit = self.search_history.histories[field.index()].limit();
+                    let mut merged = Vec::new();
+                    for item in entries_to_save.iter().cloned().chain(
+                        entries
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(serde_json::Value::as_str)
+                            .map(str::to_owned),
+                    ) {
+                        if item.is_empty() {
+                            if merged.is_empty() {
+                                merged.push(item);
+                            }
+                            continue;
+                        }
+                        if !merged.iter().any(|existing: &String| !existing.is_empty() && equivalent(existing, &item)) {
+                            merged.push(item);
+                        }
+                        if merged.len() >= limit.saturating_add(usize::from(merged.first().is_some_and(String::is_empty))) {
+                            break;
+                        }
+                    }
+                    settings["FindHistory"][field.key()] = serde_json::json!(merged);
+                } else {
+                    settings["FindHistory"][field.key()] = serde_json::json!(entries_to_save);
                 }
-                settings["FindHistory"][field.key()] = serde_json::json!(entries_to_save);
             }
             Ok(())
         }) {
@@ -176,6 +197,8 @@ impl MatrixWindow {
                 for (field, _) in saved {
                     self.search_history.persisted[field.index()] =
                         settings["FindHistory"][field.key()].clone();
+                    self.search_history.histories[field.index()] =
+                        History::load(*field, &settings["FindHistory"], equivalent);
                 }
             }
             Err(error) => {

@@ -172,21 +172,23 @@ fn compare_tab_text(left: &str, right: &str) -> std::cmp::Ordering {
     while l < left.len() && r < right.len() {
         if (48..=57).contains(&left[l]) && (48..=57).contains(&right[r]) {
             let (start_l, start_r) = (l, r);
-            let (mut number_l, mut number_r) = (0_i32, 0_i32);
             while l < left.len() && (48..=57).contains(&left[l]) {
-                number_l = number_l
-                    .saturating_mul(10)
-                    .saturating_add(i32::from(left[l] - 48));
                 l += 1;
             }
             while r < right.len() && (48..=57).contains(&right[r]) {
-                number_r = number_r
-                    .saturating_mul(10)
-                    .saturating_add(i32::from(right[r] - 48));
                 r += 1;
             }
-            let order = number_l
-                .cmp(&number_r)
+            let mut sig_l = start_l;
+            while sig_l < l && left[sig_l] == 48 {
+                sig_l += 1;
+            }
+            let mut sig_r = start_r;
+            while sig_r < r && right[sig_r] == 48 {
+                sig_r += 1;
+            }
+            let order = (l - sig_l)
+                .cmp(&(r - sig_r))
+                .then_with(|| left[sig_l..l].cmp(&right[sig_r..r]))
                 .then_with(|| (r - start_r).cmp(&(l - start_l)));
             if !order.is_eq() {
                 return order;
@@ -218,7 +220,7 @@ pub struct Buffer {
     language: crate::syntax::Language,
     language_explicit: bool,
     editor_view: ViewId,
-    other_editor: Option<EditorSession>,
+    pub(crate) other_editor: Option<EditorSession>,
     pinned: bool,
     monitoring: bool,
     user_read_only: bool,
@@ -277,6 +279,10 @@ impl Buffer {
         self.initial_placeholder = false;
         self.select_source_byte_format(file.format(), file.byte_code_page());
         self.set_backup_modified(None);
+        let mut file = file;
+        if let Some(previous) = self.disk_file.as_ref() {
+            file.inherit_saved_write_bits(previous);
+        }
         self.disk_file = Some(file);
         Ok(())
     }
@@ -336,6 +342,9 @@ impl Buffer {
     }
 
     pub fn select_format(&mut self, format: UnicodeFormat) -> bool {
+        if self.editor.document().is_read_only() {
+            return false;
+        }
         if self.format == format && self.byte_code_page.is_none() {
             return false;
         }
@@ -786,11 +795,13 @@ impl Workspace {
         }
         self.memberships = memberships;
         self.view_active = active;
-        self.mru.clear();
+        self.mru.retain(|(target, id)| self.memberships[target.index()].contains(id));
         self.mru_cycle = None;
         for target in [ViewId::Primary, ViewId::Secondary] {
             for id in self.memberships[target.index()].clone() {
-                self.record_activation(target, id);
+                if !self.mru.contains(&(target, id)) {
+                    self.mru.push((target, id));
+                }
             }
         }
         self.activate_view(view)
@@ -875,6 +886,11 @@ impl Workspace {
 
     pub fn recently_closed(&self) -> &[std::path::PathBuf] {
         &self.recently_closed
+    }
+
+    pub fn set_recently_closed(&mut self, mut paths: Vec<std::path::PathBuf>) {
+        paths.truncate(self.recent_files_limit);
+        self.recently_closed = paths;
     }
 
     pub fn clear_recent_files(&mut self) {
@@ -1055,6 +1071,15 @@ impl Workspace {
     }
 
     pub fn sort_tabs(&mut self, sort: TabSort, descending: bool) {
+        self.sort_tabs_with_udl(sort, descending, |id| Some(format!("udl:{id}")));
+    }
+
+    pub fn sort_tabs_with_udl(
+        &mut self,
+        sort: TabSort,
+        descending: bool,
+        udl_name: impl Fn(u64) -> Option<String>,
+    ) {
         let buffers = &self.buffers;
         let mut keys = BTreeMap::new();
         for buffer in buffers {
@@ -1072,7 +1097,7 @@ impl Workspace {
                         .and_then(|catalog| catalog.by_id(id))
                         .map(|profile| profile.name.clone())
                         .unwrap_or_default(),
-                    crate::syntax::Language::UserDefined(_) => String::new(),
+                    crate::syntax::Language::UserDefined(id) => udl_name(id).unwrap_or_default(),
                 },
                 _ => String::new(),
             };
@@ -1371,6 +1396,9 @@ impl Workspace {
             if let Some(state) = self.view_states[source.index()].get(&id).cloned() {
                 self.view_states[target.index()].insert(id, state);
             }
+            if let Some(color) = self.tab_colors[source.index()].get(&id).copied() {
+                self.tab_colors[target.index()].entry(id).or_insert(color);
+            }
             self.partition_pinned();
         }
         self.activate_in_view(target, id)
@@ -1526,6 +1554,22 @@ impl Workspace {
         text: &str,
         disposition: CloseDisposition,
     ) -> Result<(), WorkspaceError> {
+        self.reload_buffer_bytes(
+            id,
+            file,
+            crate::byte_buffer::ByteBuffer::from_bytes(text.as_bytes()),
+            disposition,
+        )
+    }
+
+    pub(crate) fn reload_buffer_bytes(
+        &mut self,
+        id: BufferId,
+        file: DiskFile,
+        bytes: crate::byte_buffer::ByteBuffer,
+        disposition: CloseDisposition,
+    ) -> Result<(), WorkspaceError> {
+        let large = self.large_file_restriction.classifies(file.loaded_len() as u64);
         let buffer = self
             .buffers
             .iter_mut()
@@ -1543,13 +1587,9 @@ impl Workspace {
         }
         let old_selection = buffer.editor.document().selection();
         let clamp = |position: crate::editor::ByteOffset| {
-            let mut offset = position.0.min(text.len());
-            while !text.is_char_boundary(offset) {
-                offset -= 1;
-            }
-            crate::editor::ByteOffset(offset)
+            crate::editor::ByteOffset(position.0.min(bytes.len()))
         };
-        let mut editor = EditorSession::from_file_text(text);
+        let mut editor = EditorSession::from_file_bytes(bytes.clone());
         editor
             .select(crate::editor::Selection {
                 anchor: clamp(old_selection.anchor),
@@ -1575,8 +1615,14 @@ impl Workspace {
         buffer.format = file.format();
         buffer.byte_code_page = file.byte_code_page();
         buffer.format_identity = Arc::new(());
+        buffer.large_file = large;
         buffer.set_backup_modified(None);
+        let mut file = file;
+        if let Some(previous) = buffer.disk_file.as_ref() {
+            file.inherit_saved_write_bits(previous);
+        }
         buffer.disk_file = Some(file);
+        self.opened_large_file |= large;
         Ok(())
     }
 

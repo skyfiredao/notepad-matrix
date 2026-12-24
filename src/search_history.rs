@@ -13,7 +13,7 @@ impl Field {
         let length = match self {
             Self::Find | Self::Replace => 16383,
             Self::Filter => 511,
-            Self::Directory => 259,
+            Self::Directory => usize::MAX,
         };
         let units: Vec<_> = text
             .encode_utf16()
@@ -117,6 +117,10 @@ impl History {
     }
 
     pub fn record(&mut self, text: &str, equivalent: impl Fn(&str, &str) -> bool) {
+        if self.limit == 0 {
+            self.entries.clear();
+            return;
+        }
         if text.is_empty() {
             return;
         }
@@ -128,6 +132,11 @@ impl History {
             self.entries.remove(index);
         }
         self.entries.insert(0, text.into());
+        self.entries.truncate(self.limit);
+    }
+
+    pub fn limit(&self) -> usize {
+        self.limit
     }
 
     pub fn saved(&self, current: &str) -> Vec<String> {

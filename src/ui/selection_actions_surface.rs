@@ -150,7 +150,27 @@ impl MatrixWindow {
                 let end = at + 2 + end;
                 let name = String::from_utf16_lossy(&input[at + 2..end].iter().copied().take(259).collect::<Vec<_>>());
                 let value = match name.as_str() {
-                    "CURRENT_WORD" => Some(selected.to_vec()),
+                    "CURRENT_WORD" => {
+                        let raw = String::from_utf16_lossy(selected);
+                        let budget = 259usize.saturating_sub(output.len());
+                        let mut encoded = String::new();
+                        for ch in raw.chars() {
+                            let mut piece = String::new();
+                            let mut buf = [0u8; 4];
+                            for &byte in ch.encode_utf8(&mut buf).as_bytes() {
+                                if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+                                    piece.push(byte as char);
+                                } else {
+                                    piece.push_str(&format!("%{byte:02X}"));
+                                }
+                            }
+                            if encoded.len() + piece.len() > budget {
+                                break;
+                            }
+                            encoded.push_str(&piece);
+                        }
+                        Some(encoded.encode_utf16().collect::<Vec<_>>())
+                    }
                     "FULL_CURRENT_PATH" => Some(crate::clipboard::CopyPath::Full.text(&self.workspace).encode_utf16().take(259).collect()),
                     "CURRENT_DIRECTORY" => Some(crate::clipboard::CopyPath::Directory.text(&self.workspace).encode_utf16().take(259).collect()),
                     "FILE_NAME" | "NAME_PART" | "EXT_PART" => {
@@ -204,7 +224,10 @@ impl MatrixWindow {
         let start = document.line_start(row)?.0;
         let line = document.line_text(row)?;
         let line: Vec<_> = line.split('\0').next().unwrap_or_default().encode_utf16().take(2047).collect();
-        let column = caret - start;
+        let prefix = bytes.slice(start..caret).map_err(|error| crate::editor::EditError::Storage(error.to_string()))?;
+        let prefix_bytes = prefix.to_vec();
+        let prefix = String::from_utf8_lossy(&prefix_bytes);
+        let column = prefix.split('\0').next().unwrap_or_default().encode_utf16().count();
         if column > line.len() { return Ok(String::new()); }
         let is_delimiter = |at: usize, values: &str| line.get(at)
             .is_some_and(|unit| values.encode_utf16().any(|value| value == *unit));

@@ -23,12 +23,29 @@ impl RecoveryManager {
             let filename = previous.file_name().and_then(|name| name.to_str()).ok_or_else(|| invalid("invalid backup filename"))?;
             let Some((name, timestamp)) = filename.rsplit_once('@') else { return Err(invalid("invalid backup timestamp")); };
             if name != old_name { return Err(invalid("backup filename does not match the renamed tab")); }
-            let target = previous.with_file_name(format!("{new_name}@{timestamp}"));
+            let base_timestamp = timestamp.split('.').next().unwrap_or(timestamp);
+            let mut target = previous.with_file_name(format!("{new_name}@{timestamp}"));
+            let mut sequence = 1u64;
             let mut renamed = metadata.clone();
             renamed["name"] = new_name.into();
-            renamed["backupFilePath"] = serde_json::to_value(&target)?;
-            raw_backup::path(&session.store, &renamed)?;
-            fs::rename(&previous, &target)?;
+            loop {
+                renamed["backupFilePath"] = serde_json::to_value(&target)?;
+                raw_backup::path(&session.store, &renamed)?;
+                match fs::hard_link(&previous, &target) {
+                    Ok(()) => {
+                        if let Err(error) = fs::remove_file(&previous) {
+                            let _ = fs::remove_file(&target);
+                            return Err(error);
+                        }
+                        break;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                        target = previous.with_file_name(format!("{new_name}@{base_timestamp}.{sequence}"));
+                        sequence += 1;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
             if let Err(error) = session.store.update_json(&metadata_path, &metadata, |document| {
                 document["name"] = renamed["name"].clone();
                 document["backupFilePath"] = renamed["backupFilePath"].clone();
@@ -49,10 +66,10 @@ impl SessionFile {
         let mut documents = Vec::new();
         let mut identities = BTreeMap::new();
         for buffer in workspace.buffers().iter().filter(|buffer| {
-            buffer
-                .disk_file
-                .as_ref()
-                .is_some_and(|file| file.path().is_file())
+            buffer.disk_file.as_ref().is_some_and(|file| {
+                file.path().is_file()
+                    || (workspace.keep_absent_session_files() && file.is_placeholder())
+            })
         }) {
             let key = format!("saved-session-buffer-{}", documents.len() + 1);
             identities.insert(buffer.id(), key.clone());
@@ -62,7 +79,13 @@ impl SessionFile {
                 .as_ref()
                 .map(|file| serde_json::to_value(file.path()))
                 .transpose()?;
-            documents.push(serde_json::json!({"key":key,"path":path,"anchor":selection.anchor.0,"head":selection.head.0,"language":buffer.language().key(),"udl":workspace.udl_language_name(buffer.language()),"codepage":buffer.byte_code_page().map(crate::files::ByteFormatCodePage::value),"pinned":buffer.is_pinned(),"monitoring":buffer.is_monitoring(),"user_read_only":buffer.is_user_read_only(),"marks":buffer.editor.document().bookmarked_lines().collect::<Vec<_>>()}));
+            let unicode_format = buffer
+                .byte_code_page()
+                .is_none()
+                .then(|| buffer.disk_file.as_ref().and_then(DiskFile::explicit_unicode_format))
+                .flatten()
+                .map(crate::files::UnicodeFormat::key);
+            documents.push(serde_json::json!({"key":key,"path":path,"anchor":selection.anchor.0,"head":selection.head.0,"language":buffer.language().key(),"udl":workspace.udl_language_name(buffer.language()),"codepage":buffer.byte_code_page().map(crate::files::ByteFormatCodePage::value),"unicode_format":unicode_format,"pinned":buffer.is_pinned(),"monitoring":buffer.is_monitoring(),"user_read_only":buffer.is_user_read_only(),"marks":buffer.editor.document().bookmarked_lines().collect::<Vec<_>>()}));
         }
         let views = [ViewId::Primary,ViewId::Secondary].into_iter().map(|view| {
             let members = workspace.view_buffer_ids(view).iter().filter_map(|id| {
@@ -103,6 +126,7 @@ impl SessionFile {
         if let Some(documents) = manifest["documents"].as_array() {
             for document in documents {
                 if let Some(codepage) = crate::files::ByteFormatCodePage::from_value(&document["codepage"])? { codepage.encode("")?; }
+                crate::files::UnicodeFormat::from_value(&document["unicode_format"])?;
                 if document.get("udl").is_some_and(|value| !value.is_null() && !value.is_string()) {
                     return Err(invalid("invalid session user language name"));
                 }
@@ -166,7 +190,20 @@ impl SessionFile {
         Ok(())
     }
 
+    pub fn baseline(&self) -> Option<(PathBuf, Vec<u8>)> {
+        self.baseline.clone()
+    }
+
+    pub fn with_baseline(mut self, baseline: Option<(PathBuf, Vec<u8>)>) -> Self {
+        self.baseline = baseline;
+        self
+    }
+
     pub fn save(&self, path: &Path, overwrite: crate::files::OverwritePolicy) -> io::Result<()> {
+        self.save_returning_bytes(path, overwrite).map(|_| ())
+    }
+
+    pub fn save_returning_bytes(&self, path: &Path, overwrite: crate::files::OverwritePolicy) -> io::Result<Vec<u8>> {
         self.validate()?;
         let _access = crate::file_access::directory(path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new(".")))?;
         let previous = match fs::read(path) {
@@ -192,8 +229,9 @@ impl SessionFile {
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
+        let written = serde_json::to_vec_pretty(&self.document)?;
         let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-        temporary.write_all(&serde_json::to_vec_pretty(&self.document)?)?;
+        temporary.write_all(&written)?;
         temporary.as_file().sync_all()?;
         let current = match fs::read(path) {
             Ok(bytes) => Some(bytes),
@@ -203,19 +241,51 @@ impl SessionFile {
         if current != previous {
             return Err(io::Error::other("session file changed while saving"));
         }
-        temporary.persist(path).map_err(|error| error.error)?;
-        Ok(())
+        if overwrite == crate::files::OverwritePolicy::Refuse {
+            temporary
+                .persist_noclobber(path)
+                .map_err(|error| error.error)?;
+        } else {
+            temporary.persist(path).map_err(|error| error.error)?;
+        }
+        Ok(written)
+    }
+
+    pub fn preload(
+        &self,
+        already_open: &std::collections::BTreeSet<PathBuf>,
+    ) -> io::Result<std::collections::BTreeMap<String, io::Result<(crate::files::DiskFile, crate::byte_buffer::ByteBuffer)>>> {
+        let _keys = self.validate()?;
+        RecoverySession::preload_session_files(&self.document["session"], already_open)
     }
 
     pub fn restore_into(&self, workspace: &mut Workspace) -> io::Result<Vec<String>> {
+        self.restore_into_with_preloaded(workspace, None)
+    }
+
+    pub fn restore_into_preloaded(
+        &self,
+        workspace: &mut Workspace,
+        preloaded: std::collections::BTreeMap<String, io::Result<(crate::files::DiskFile, crate::byte_buffer::ByteBuffer)>>,
+    ) -> io::Result<Vec<String>> {
+        self.restore_into_with_preloaded(workspace, Some(preloaded))
+    }
+
+    fn restore_into_with_preloaded(
+        &self,
+        workspace: &mut Workspace,
+        preloaded: Option<std::collections::BTreeMap<String, io::Result<(crate::files::DiskFile, crate::byte_buffer::ByteBuffer)>>>,
+    ) -> io::Result<Vec<String>> {
         let keys = self.validate()?;
         let empty = (workspace.buffers().len() == 1
             && workspace.active().disk_file.is_none()
             && !workspace.active().is_modified()
             && workspace.active().editor.document().len_bytes() == 0)
             .then(|| (workspace.active_view(), workspace.active().id()));
+        let preexisting: std::collections::BTreeSet<crate::workspace::BufferId> =
+            workspace.buffers().iter().map(|buffer| buffer.id()).collect();
         let mut warnings = Vec::new();
-        let (_, active) = RecoverySession::restore_document_data(
+        let (_, active) = RecoverySession::restore_document_data_with_preloaded(
             workspace,
             &self.document["session"],
             &keys,
@@ -226,6 +296,7 @@ impl SessionFile {
                     "manual session loading does not read recovery payloads",
                 ))
             },
+            preloaded,
             &mut warnings,
         )?;
         if let Some(documents) = self.document["session"]["documents"].as_array() {
@@ -234,7 +305,10 @@ impl SessionFile {
                 let path: PathBuf = serde_json::from_value(document["path"].clone())?;
                 let resolved = fs::canonicalize(&path).unwrap_or(path);
                 let codepage = crate::files::ByteFormatCodePage::from_value(&document["codepage"])?;
-                if let Some(buffer) = workspace.buffers_mut().find(|buffer| buffer.disk_file.as_ref().is_some_and(|file| file.path() == resolved)) { buffer.restore_byte_code_page(codepage); }
+                if let Some(buffer) = workspace.buffers_mut().find(|buffer| {
+                    !preexisting.contains(&buffer.id())
+                        && buffer.disk_file.as_ref().is_some_and(|file| file.path() == resolved)
+                }) { buffer.restore_byte_code_page(codepage); }
             }
         }
         workspace.refresh_udl_metadata();

@@ -108,6 +108,39 @@ impl SaveBackupOptions {
                 ));
             }
             filename.push(format!(".{timestamp}"));
+            let contents = std::fs::read(original)?;
+            let mut temporary = tempfile::NamedTempFile::new_in(&directory)?;
+            temporary.write_all(&contents)?;
+            temporary.as_file().sync_all()?;
+            let mut attempt = 0u32;
+            loop {
+                let mut candidate_name = filename.clone();
+                if attempt > 0 {
+                    candidate_name.push(format!(".{attempt}"));
+                }
+                candidate_name.push(".bak");
+                let target = directory.join(candidate_name);
+                match temporary.persist_noclobber(&target) {
+                    Ok(file) => return Ok(Some((target, file))),
+                    Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+                        temporary = error.file;
+                        attempt = attempt.checked_add(1).ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::AlreadyExists, "too many backups in the same second")
+                        })?;
+                    }
+                    Err(error) => return Err(error.error),
+                }
+            }
+        } else if self.directory.is_some() {
+            use sha2::Digest;
+            let parent = original.parent().unwrap_or_else(|| Path::new("."));
+            let digest = sha2::Sha256::digest(parent.as_os_str().as_encoded_bytes());
+            let mut suffix = String::with_capacity(17);
+            suffix.push('.');
+            for byte in &digest[..8] {
+                suffix.push_str(&format!("{byte:02x}"));
+            }
+            filename.push(suffix);
         }
         filename.push(".bak");
         let target = directory.join(filename);

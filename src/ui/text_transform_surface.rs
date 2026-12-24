@@ -42,9 +42,29 @@ fn native_locale_keys(session: &EditorSession) -> Result<Vec<Vec<u8>>, String> {
     let snapshot = session.document().byte_snapshot();
     let selections = session.selections();
     let empty = selections.ranges().iter().all(|range| range.is_empty());
+    let line_count = snapshot.line_count();
+    let (first_row, last_row) = if empty {
+        (0, line_count.saturating_sub(1))
+    } else {
+        let mut first = line_count.saturating_sub(1);
+        let mut last = 0;
+        for range in selections.ranges() {
+            let selected = range.selection.range();
+            let r_start = snapshot.line_index(selected.start.0).map_err(|error| error.to_string())?;
+            let r_end_byte = if selected.end.0 > selected.start.0 && snapshot.line_start(snapshot.line_index(selected.end.0).map_err(|error| error.to_string())?).map_err(|error| error.to_string())? == selected.end.0 {
+                selected.end.0 - 1
+            } else {
+                selected.end.0
+            };
+            let r_end = snapshot.line_index(r_end_byte).map_err(|error| error.to_string())?;
+            first = first.min(r_start);
+            last = last.max(r_end);
+        }
+        (first, last)
+    };
     let locale = NSLocale::currentLocale();
-    let mut values = Vec::new();
-    for row in 0..snapshot.line_count() {
+    let mut values = Vec::with_capacity(last_row.saturating_sub(first_row) + 1);
+    for row in first_row..=last_row {
         let start = snapshot.line_start(row).map_err(|error| error.to_string())?;
         let mut end = start;
         while end < snapshot.len() && !snapshot.is_line_end(end) { end += 1; }
@@ -83,13 +103,13 @@ fn native_locale_keys(session: &EditorSession) -> Result<Vec<Vec<u8>>, String> {
     };
     let mut order: Vec<_> = (0..values.len()).collect();
     order.sort_by(|&a, &b| compare(a, b));
-    let mut keys = vec![Vec::new(); values.len()];
+    let mut keys = vec![Vec::new(); line_count];
     let mut rank = 0u64;
     for (slot, &index) in order.iter().enumerate() {
         if slot > 0 && compare(order[slot - 1], index) != std::cmp::Ordering::Equal {
             rank += 1;
         }
-        keys[index] = rank.to_be_bytes().to_vec();
+        keys[first_row + index] = rank.to_be_bytes().to_vec();
     }
     Ok(keys)
 }

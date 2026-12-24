@@ -162,11 +162,17 @@ impl MatrixWindow {
             return false;
         }
         if let Some(path) = self.preferences.files.loaded_session_path.clone() {
+            let baseline = self.preferences.files.loaded_session_baseline.clone();
             let result = crate::recovery::SessionFile::capture(&self.workspace)
-                .and_then(|session| session.save(&path,crate::files::OverwritePolicy::Confirmed));
-            if let Err(error) = result {
-                self.notify_editor_error(format!("会话自动保存失败: {error}"),cx);
-                return false;
+                .and_then(|session| session.with_baseline(baseline).save_returning_bytes(&path, crate::files::OverwritePolicy::Confirmed));
+            match result {
+                Ok(saved_bytes) => {
+                    self.preferences.files.loaded_session_baseline = Some((path, saved_bytes));
+                }
+                Err(error) => {
+                    self.notify_editor_error(format!("会话自动保存失败: {error}"), cx);
+                    return false;
+                }
             }
         }
         let result = match &mut self.recovery {
@@ -207,6 +213,10 @@ impl MatrixWindow {
 
     pub(super) fn confirm_absent_session_files(&mut self, manually_saved: bool, window: &mut Window, cx: &mut Context<Self>) {
         let ids: Vec<_> = self.workspace.buffers().iter().filter(|buffer| buffer.disk_file.as_ref().is_some_and(crate::files::DiskFile::is_placeholder)).map(|buffer| buffer.id()).collect();
+        self.confirm_absent_session_files_for(ids, manually_saved, window, cx);
+    }
+
+    pub(super) fn confirm_absent_session_files_for(&mut self, ids: Vec<crate::workspace::BufferId>, manually_saved: bool, window: &mut Window, cx: &mut Context<Self>) {
         if ids.is_empty() || self.preferences.files.placeholder_decision_pending { return; }
         self.preferences.files.placeholder_decision_pending = true;
         let message = if manually_saved {
@@ -222,6 +232,10 @@ impl MatrixWindow {
                 match response {
                     Ok(0) => {},
                     Ok(_) => {
+                        if manually_saved {
+                            view.preferences.files.loaded_session_path = None;
+                            view.preferences.files.loaded_session_baseline = None;
+                        }
                         for id in ids {
                             if let Err(error) = view.workspace.close_buffer(id,crate::workspace::CloseDisposition::IfUnmodified) {
                                 view.notify_editor_error(error.to_string(),cx);

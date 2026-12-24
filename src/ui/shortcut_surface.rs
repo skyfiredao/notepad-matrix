@@ -815,18 +815,39 @@ impl MatrixWindow {
         let result = if delete { candidate.delete(&key) } else { candidate.modify(&key, &name, bindings) };
         let result = result.and_then(|_| {
             if !self.shortcut_mapper.defaults.is_empty() { let mut templates = self.shortcut_mapper.extra.clone(); templates.extend(shortcut_templates(&candidate)); candidate.native_bindings(self.shortcut_mapper.defaults.clone(), templates, cx)?; }
-            candidate.save(store)?;
             if let CommandKey::Macro(index) = key {
                 let previous_name = self.macro_dialogs.library.macros.get(index).map(|saved| saved.name.clone()).ok_or_else(|| io::Error::other("Macro is no longer available"))?;
-                let update = store.update_json(Path::new("macros.json"), &serde_json::json!({"schema_version": 1, "macros": []}), |document| {
+                let mut saved_entry = None;
+                store.update_json(Path::new("macros.json"), &serde_json::json!({"schema_version": 1, "macros": []}), |document| {
                     let entries = document.get_mut("macros").and_then(serde_json::Value::as_array_mut).ok_or_else(|| io::Error::other("Invalid macro library"))?;
                     if entries.get(index).and_then(|entry| entry.get("name")).and_then(serde_json::Value::as_str) != Some(previous_name.as_str()) { return Err(io::Error::other("Macro library changed; reopen Shortcut mapper")); }
-                    if delete { entries.remove(index); } else { entries[index]["name"] = name.clone().into(); }
+                    if delete {
+                        saved_entry = Some(entries.remove(index));
+                    } else {
+                        saved_entry = entries.get(index).cloned();
+                        entries[index]["name"] = name.clone().into();
+                    }
                     Ok(())
-                });
-                if let Err(error) = update {
-                    return match self.shortcut_mapper.bindings.save(store) { Ok(()) => Err(error), Err(rollback) => Err(io::Error::other(format!("{error}; shortcuts.xml rollback failed: {rollback}"))) };
+                })?;
+                if let Err(error) = candidate.save(store) {
+                    let rollback = store.update_json(Path::new("macros.json"), &serde_json::json!({"schema_version": 1, "macros": []}), |document| {
+                        let entries = document.get_mut("macros").and_then(serde_json::Value::as_array_mut).ok_or_else(|| io::Error::other("Invalid macro library"))?;
+                        if let Some(entry) = saved_entry.take() {
+                            if delete {
+                                entries.insert(index.min(entries.len()), entry);
+                            } else if index < entries.len() {
+                                entries[index] = entry;
+                            }
+                        }
+                        Ok(())
+                    });
+                    return match rollback {
+                        Ok(_) => Err(error),
+                        Err(rollback_error) => Err(io::Error::other(format!("{error}; macros.json rollback failed: {rollback_error}"))),
+                    };
                 }
+            } else {
+                candidate.save(store)?;
             }
             Ok(())
         });

@@ -35,6 +35,7 @@ pub struct ProjectNode {
     pub kind: NodeKind,
     pub children: Vec<ProjectNode>,
     pub expanded: bool,
+    pub missing: bool,
 }
 
 impl ProjectNode {
@@ -46,14 +47,20 @@ impl ProjectNode {
     }
 
     pub fn is_missing(&self) -> bool {
-        self.file_path().is_some_and(|path| !path.is_file())
+        self.missing
     }
+}
+
+fn baseline_digest(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    format!("{:x}", sha2::Sha256::digest(bytes))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProjectWorkspace {
     roots: Vec<ProjectNode>,
     path: Option<PathBuf>,
+    baseline: Option<String>,
     dirty: bool,
     next_id: NodeId,
     pub visible: bool,
@@ -65,6 +72,7 @@ impl Default for ProjectWorkspace {
         Self {
             roots: Vec::new(),
             path: None,
+            baseline: None,
             dirty: false,
             next_id: 1,
             visible: false,
@@ -105,6 +113,43 @@ fn find_mut(nodes: &mut [ProjectNode], id: NodeId) -> Option<&mut ProjectNode> {
 }
 
 impl ProjectWorkspace {
+    pub fn relocate_paths(&mut self, from: &Path, to: &Path) -> bool {
+        fn visit(nodes: &mut [ProjectNode], from: &Path, to: &Path) -> bool {
+            let mut changed = false;
+            for node in nodes {
+                if let NodeKind::File(path) = &mut node.kind {
+                    if *path == from {
+                        let old_file_name = path
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .map(str::to_owned);
+                        *path = to.to_path_buf();
+                        if old_file_name.as_deref() == Some(node.name.as_str())
+                            && let Some(new_name) = to.file_name().and_then(|name| name.to_str())
+                        {
+                            node.name = new_name.to_owned();
+                        }
+                        node.missing = !path.is_file();
+                        changed = true;
+                    } else if let Ok(suffix) = path.strip_prefix(from) {
+                        *path = to.join(suffix);
+                        node.missing = !path.is_file();
+                        changed = true;
+                    }
+                }
+                if visit(&mut node.children, from, to) {
+                    changed = true;
+                }
+            }
+            changed
+        }
+        let changed = visit(&mut self.roots, from, to);
+        if changed {
+            self.dirty = true;
+        }
+        changed
+    }
+
     pub fn roots(&self) -> &[ProjectNode] {
         &self.roots
     }
@@ -118,12 +163,38 @@ impl ProjectWorkspace {
         find(&self.roots, id)
     }
 
+    fn node_depth(&self, id: NodeId) -> Option<usize> {
+        fn depth(nodes: &[ProjectNode], id: NodeId, current: usize) -> Option<usize> {
+            for node in nodes {
+                if node.id == id {
+                    return Some(current);
+                }
+                if let Some(found) = depth(&node.children, id, current + 1) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        depth(&self.roots, id, 0)
+    }
+
+    fn subtree_height(node: &ProjectNode) -> usize {
+        node.children
+            .iter()
+            .map(|child| 1 + Self::subtree_height(child))
+            .max()
+            .unwrap_or(0)
+    }
+
     fn insert(&mut self, parent: Option<NodeId>, name: &str, kind: NodeKind) -> io::Result<NodeId> {
         valid_name(name)?;
         if let Some(parent) = parent {
             let node = self.node(parent).ok_or_else(|| invalid("Unknown parent"))?;
             if matches!(node.kind, NodeKind::File(_)) {
                 return Err(invalid("Files cannot contain entries"));
+            }
+            if self.node_depth(parent).is_some_and(|depth| depth + 1 > 128) {
+                return Err(invalid("Workspace nesting exceeds 128 levels"));
             }
         } else if kind != NodeKind::Project {
             return Err(invalid("Only projects belong at the workspace root"));
@@ -132,12 +203,17 @@ impl ProjectWorkspace {
         let next_id = id
             .checked_add(1)
             .ok_or_else(|| invalid("Too many project entries"))?;
+        let missing = match &kind {
+            NodeKind::File(path) => !path.is_file(),
+            _ => false,
+        };
         let node = ProjectNode {
             id,
             name: name.into(),
             kind,
             children: Vec::new(),
             expanded: true,
+            missing,
         };
         if let Some(parent) = parent {
             let target =
@@ -244,6 +320,12 @@ impl ProjectWorkspace {
                 {
                     return Err(invalid("Drop target must be a project or group"));
                 }
+                let target_depth = self
+                    .node_depth(target)
+                    .ok_or_else(|| invalid("Unknown target"))?;
+                if target_depth + 1 + Self::subtree_height(source) > 128 {
+                    return Err(invalid("Workspace nesting exceeds 128 levels"));
+                }
             }
         }
         let selected = self.selected;
@@ -329,6 +411,7 @@ impl ProjectWorkspace {
             .filter(|node| matches!(node.kind, NodeKind::File(_)))
             .ok_or_else(|| invalid("Select a file entry"))?;
         node.name = name;
+        node.missing = !path.is_file();
         node.kind = NodeKind::File(path);
         self.dirty = true;
         Ok(())
@@ -450,6 +533,7 @@ impl ProjectWorkspace {
                 return Err(invalid("A filename cannot contain path separators"));
             }
             path.set_file_name(name);
+            node.missing = !path.is_file();
         }
         node.name = name.into();
         self.dirty = true;
@@ -498,37 +582,63 @@ impl ProjectWorkspace {
             .path
             .clone()
             .ok_or_else(|| invalid("Choose a workspace save path first"))?;
-        self.save_as(&path)
+        if let Some(baseline) = &self.baseline {
+            let _access = crate::file_access::read(&path)?;
+            let current = std::fs::read(&path)?;
+            if baseline_digest(&current) != *baseline {
+                return Err(io::Error::other("Workspace file changed outside the application"));
+            }
+        }
+        let bytes = self.export_bytes(&path)?;
+        self.baseline = Some(baseline_digest(&bytes));
+        self.dirty = false;
+        Ok(())
     }
 
     pub fn save_as(&mut self, path: &Path) -> io::Result<()> {
         let path = absolute(path)?;
-        self.export(&path)?;
+        let bytes = self.export_bytes(&path)?;
         self.path = Some(path);
+        self.baseline = Some(baseline_digest(&bytes));
         self.dirty = false;
         Ok(())
     }
 
     pub fn export(&self, path: &Path) -> io::Result<()> {
+        self.export_bytes(path)?;
+        Ok(())
+    }
+
+    fn export_bytes(&self, path: &Path) -> io::Result<Vec<u8>> {
         let _access = crate::file_access::directory(path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new(".")))?;
         let path = absolute(path)?;
         let base = path
             .parent()
             .ok_or_else(|| invalid("Workspace path has no parent"))?;
         let value = self.encode(base)?;
+        let mut bytes = serde_json::to_vec_pretty(&value)?;
+        bytes.push(b'\n');
+        if bytes.len() > 16 * 1024 * 1024 {
+            return Err(invalid("Workspace exceeds 16 MiB"));
+        }
         let mut temporary = tempfile::NamedTempFile::new_in(base)?;
-        serde_json::to_writer_pretty(temporary.as_file_mut(), &value)?;
-        temporary.write_all(b"\n")?;
+        temporary.write_all(&bytes)?;
         temporary.as_file_mut().sync_all()?;
         temporary.persist(&path).map_err(|error| error.error)?;
-        Ok(())
+        Ok(bytes)
     }
 
     pub fn load(&mut self, path: &Path, discard_changes: bool) -> io::Result<()> {
+        use std::io::Read;
         self.allow_replace(discard_changes)?;
         let _access = crate::file_access::read(path)?;
         let path = absolute(path)?;
-        let input = std::fs::read(&path)?;
+        let file = std::fs::File::open(&path)?;
+        if file.metadata()?.len() > 16 * 1024 * 1024 {
+            return Err(invalid("Workspace exceeds 16 MiB"));
+        }
+        let mut input = Vec::new();
+        file.take(16 * 1024 * 1024 + 1).read_to_end(&mut input)?;
         if input.len() > 16 * 1024 * 1024 {
             return Err(invalid("Workspace exceeds 16 MiB"));
         }
@@ -538,6 +648,7 @@ impl ProjectWorkspace {
             .ok_or_else(|| invalid("Workspace path has no parent"))?;
         let mut loaded = Self::decode(&value, base)?;
         loaded.path = Some(path);
+        loaded.baseline = Some(baseline_digest(&input));
         loaded.visible = self.visible;
         *self = loaded;
         Ok(())
@@ -552,11 +663,14 @@ impl ProjectWorkspace {
     }
 
     fn encode(&self, base: &Path) -> io::Result<Value> {
-        fn encode_node(node: &ProjectNode, base: &Path) -> io::Result<Value> {
+        fn encode_node(node: &ProjectNode, base: &Path, depth: usize) -> io::Result<Value> {
+            if depth > 128 {
+                return Err(invalid("Workspace nesting exceeds 128 levels"));
+            }
             let children = node
                 .children
                 .iter()
-                .map(|child| encode_node(child, base))
+                .map(|child| encode_node(child, base, depth + 1))
                 .collect::<io::Result<Vec<_>>>()?;
             let (kind, path) = match &node.kind {
                 NodeKind::Project => ("project", Value::Null),
@@ -580,7 +694,7 @@ impl ProjectWorkspace {
         let projects = self
             .roots
             .iter()
-            .map(|node| encode_node(node, base))
+            .map(|node| encode_node(node, base, 0))
             .collect::<io::Result<Vec<_>>>()?;
         Ok(json!({"format": "notepad-matrix-projects", "version": 1, "projects": projects}))
     }
@@ -635,12 +749,17 @@ impl ProjectWorkspace {
             let expanded = value["expanded"]
                 .as_bool()
                 .ok_or_else(|| invalid("Missing expansion state"))?;
+            let missing = match &kind {
+                NodeKind::File(path) => !path.is_file(),
+                _ => false,
+            };
             Ok(ProjectNode {
                 id,
                 name: name.into(),
                 kind,
                 children,
                 expanded,
+                missing,
             })
         }
         let roots = value["projects"]
@@ -700,6 +819,16 @@ impl ProjectPanels {
             .ok_or_else(|| invalid("Project panel index must be 0, 1, or 2"))
     }
 
+    pub fn relocate_paths(&mut self, from: &Path, to: &Path) -> bool {
+        let mut changed = false;
+        for panel in &mut self.panels {
+            if panel.relocate_paths(from, to) {
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub fn snapshot(&self) -> io::Result<Value> {
         let base = std::env::current_dir()
             .ok()
@@ -715,7 +844,7 @@ impl ProjectPanels {
             .ok_or_else(|| invalid("Snapshot base must be UTF-8"))?;
         let panels = self.panels.iter().map(|panel| {
             let path = panel.path.as_ref().map(|path| path.to_str().ok_or_else(|| invalid("Workspace path must be UTF-8"))).transpose()?;
-            Ok(json!({"workspace": panel.encode(&base)?, "base": base_text, "path": path, "dirty": panel.dirty, "visible": panel.visible, "selected": panel.selected, "next_id": panel.next_id}))
+            Ok(json!({"workspace": panel.encode(&base)?, "base": base_text, "path": path, "baseline": panel.baseline, "dirty": panel.dirty, "visible": panel.visible, "selected": panel.selected, "next_id": panel.next_id}))
         }).collect::<io::Result<Vec<Value>>>()?;
         Ok(json!({"format": "notepad-matrix-project-panels", "version": 1, "panels": panels}))
     }
@@ -743,6 +872,20 @@ impl ProjectPanels {
                 Value::Null => None,
                 Value::String(path) if Path::new(path).is_absolute() => Some(PathBuf::from(path)),
                 _ => return Err(invalid("Invalid workspace path")),
+            };
+            panel.baseline = match entry.get("baseline") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(hex)) if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) => Some(hex.clone()),
+                Some(Value::String(hex)) if hex.len() % 2 == 0 && hex.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                    let mut bytes = Vec::with_capacity(hex.len() / 2);
+                    for pair in hex.as_bytes().chunks_exact(2) {
+                        let byte = u8::from_str_radix(std::str::from_utf8(pair).map_err(|_| invalid("Invalid baseline"))?, 16)
+                            .map_err(|_| invalid("Invalid baseline"))?;
+                        bytes.push(byte);
+                    }
+                    Some(baseline_digest(&bytes))
+                }
+                _ => return Err(invalid("Invalid baseline")),
             };
             panel.visible = entry["visible"]
                 .as_bool()

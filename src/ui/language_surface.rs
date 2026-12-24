@@ -11,15 +11,26 @@ pub(super) struct UdlSyntaxCache {
 
 impl UdlSyntaxCache {
     pub(super) fn style_at(&self, position: usize) -> Option<crate::udl::UdlStyleId> {
+        let index = self.lexed.spans.partition_point(|span| span.range.end <= position);
         self.lexed
             .spans
-            .iter()
-            .find(|span| span.range.contains(&position))
+            .get(index)
+            .filter(|span| span.range.contains(&position))
             .map(|span| span.style)
     }
 }
 
 impl MatrixWindow {
+    pub(super) fn udl_brace_style(&self, byte: usize) -> Option<u16> {
+        let crate::syntax::Language::UserDefined(id) = self.workspace.active().language() else {
+            return None;
+        };
+        let cache = self.udl.syntax_cache.as_ref()?;
+        if cache.id != id || cache.revision != self.editor().display_revision() {
+            return None;
+        }
+        cache.style_at(byte).map(|style| style as u16)
+    }
     pub(super) fn select_language(
         &mut self,
         language: crate::syntax::Language,
@@ -470,11 +481,24 @@ impl MatrixWindow {
     }
 
     pub(super) fn editor_link_at(&self, position: ByteOffset) -> Option<std::ops::Range<ByteOffset>> {
-        if !self.workspace.clickable_links_allowed() {
+        use ropey::LineType;
+        if !self.workspace.clickable_links_allowed() || !self.preferences.files.links.enabled() {
             return None;
         }
-        let text = self.editor().display_text();
-        let range = self.preferences.files.links.link_at(&text, position.0)?;
+        let snapshot = self.editor().display_snapshot();
+        if position.0 >= snapshot.len() || !snapshot.is_char_boundary(position.0) {
+            return None;
+        }
+        let line = snapshot.byte_to_line_idx(position.0, LineType::LF_CR);
+        let line_start = snapshot.line_to_byte_idx(line, LineType::LF_CR);
+        let line_end = if line + 1 < snapshot.len_lines(LineType::LF_CR) {
+            snapshot.line_to_byte_idx(line + 1, LineType::LF_CR)
+        } else {
+            snapshot.len()
+        };
+        let line_text = snapshot.slice(line_start..line_end).to_string();
+        let local = self.preferences.files.links.link_at(&line_text, position.0 - line_start)?;
+        let range = (local.start + line_start)..(local.end + line_start);
         let projection = self.editor().document().projection();
         let start = projection.source_position(crate::byte_projection::DisplayByteOffset(range.start), crate::byte_projection::Affinity::Before).ok()?;
         let end = projection.source_position(crate::byte_projection::DisplayByteOffset(range.end), crate::byte_projection::Affinity::After).ok()?;

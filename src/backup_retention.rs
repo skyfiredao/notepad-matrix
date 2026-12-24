@@ -588,6 +588,20 @@ fn cleanup_managed(
                 .path
                 .parent()
                 .ok_or_else(|| invalid("managed backup parent is missing"))?;
+            match fs::symlink_metadata(parent) {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    let unmounted_volume = parent.strip_prefix("/Volumes").ok()
+                        .and_then(|rest| rest.components().next())
+                        .map(|comp| Path::new("/Volumes").join(comp.as_os_str()))
+                        .is_some_and(|vol| fs::symlink_metadata(&vol).is_err_and(|err| err.kind() == io::ErrorKind::NotFound));
+                    if !unmounted_volume {
+                        pruned.insert(entry.path.clone());
+                    }
+                    return Ok(false);
+                }
+                Err(error) => return Err(error),
+            }
             let _access = crate::file_access::directory(parent)?;
             if fs::canonicalize(parent)? != parent
                 || !entry.parent.same_file(&directory_identity(parent)?)

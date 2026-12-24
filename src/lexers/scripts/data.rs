@@ -89,13 +89,13 @@ pub(super) fn pascal(s: &mut Scan<'_>) {
             );
             if directive && s.prop("fold.preprocessor", false) {
                 let word = s.text[a + if curly { 2 } else { 3 }..i].to_ascii_lowercase();
-                if word.starts_with("if") || word.starts_with("region") {
-                    s.fold(a, 1);
-                } else if word.starts_with("endif")
+                if word.starts_with("endif")
                     || word.starts_with("ifend")
                     || word.starts_with("endregion")
                 {
                     s.fold(a, -1);
+                } else if word.starts_with("if") || word.starts_with("region") {
+                    s.fold(a, 1);
                 }
             } else if !directive && s.prop("fold.comment", false) {
                 s.fold(a, 1);

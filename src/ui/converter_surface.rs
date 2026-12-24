@@ -57,11 +57,32 @@ impl MatrixWindow {
             .ok_or_else(|| io::Error::other("Converter has no private configuration store"))
             .and_then(Configuration::load);
         match configuration {
-            Ok(configuration) => self.converter_state.configuration = Some(configuration),
+            Ok(configuration) => {
+                self.converter_state.configuration = Some(configuration);
+                self.converter_state.configuration_error = None;
+            }
             Err(error) => {
                 let message = format!("Converter configuration could not be loaded: {error}");
+                self.converter_state.configuration = None;
                 self.converter_state.configuration_error = Some(message.clone());
                 self.notify_editor_error(message, cx);
+            }
+        }
+    }
+
+    fn reload_converter_configuration(&mut self) {
+        if !self.converter_enabled { return; }
+        let configuration = self.settings_store.as_ref()
+            .ok_or_else(|| io::Error::other("Converter has no private configuration store"))
+            .and_then(Configuration::load);
+        match configuration {
+            Ok(configuration) => {
+                self.converter_state.configuration = Some(configuration);
+                self.converter_state.configuration_error = None;
+            }
+            Err(error) => {
+                self.converter_state.configuration = None;
+                self.converter_state.configuration_error = Some(format!("Converter configuration could not be loaded: {error}"));
             }
         }
     }
@@ -167,39 +188,84 @@ impl MatrixWindow {
     pub(super) fn converter_transform(&mut self, operation: crate::converter::ConverterOperation, window: &mut Window, cx: &mut Context<Self>) {
         if self.route_to_document(window, cx, move |view, window, cx| view.converter_transform(operation, window, cx)) { return; }
         if !self.converter_enabled || self.file_busy || self.close_dialog || self.save_all_dialog || self.batch_editing_blocked() { return; }
-        let range = self.editor().document().selection().range();
-        if range.is_empty() { return; }
+        let selections = self.editor().selections();
+        if selections.ranges().iter().all(|range| range.selection.range().is_empty()) { return; }
         if self.editor().has_composition() {
             self.notify_editor_error(crate::editor::EditError::UnsupportedComposition.to_string(), cx);
             return;
         }
         self.initialize_converter(window, cx);
+        self.reload_converter_configuration();
         let Some(configuration) = self.converter_state.configuration else {
             let message = self.converter_state.configuration_error.clone().unwrap_or_else(|| "Converter configuration has not been loaded".into());
             self.converter_prompt("Converter plugin", &message, window, cx);
             return;
         };
-        let selected = match self.editor().document().byte_snapshot().slice(range.start.0..range.end.0) {
-            Ok(bytes) => bytes.to_vec(),
-            Err(error) => {
-                self.notify_editor_error(error.to_string(), cx);
+        let mut bytes = self.editor().document().byte_snapshot();
+        let eol = self.editor().line_ending();
+        let mut order: Vec<_> = (0..selections.ranges().len()).collect();
+        order.sort_by_key(|&index| selections.ranges()[index].selection.range().start);
+        let mut replacements = Vec::with_capacity(order.len());
+        for &index in &order {
+            let range = selections.ranges()[index].selection.range();
+            if range.is_empty() {
+                replacements.push((index, range, None));
+                continue;
+            }
+            let selected = match bytes.slice(range.start.0..range.end.0) {
+                Ok(slice) => slice.to_vec(),
+                Err(error) => {
+                    self.notify_editor_error(error.to_string(), cx);
+                    return;
+                }
+            };
+            match crate::converter::transform_bytes(&selected, operation, eol, configuration) {
+                Ok(converted) => replacements.push((index, range, Some(converted))),
+                Err(error) => {
+                    self.converter_prompt("Converter plugin", &error.to_string(), window, cx);
+                    return;
+                }
+            }
+        }
+        let mut next_selections = selections.clone();
+        let mut edits = crate::editor::LineEdits::default();
+        let mut shift = 0isize;
+        let mut converted_spans = Vec::new();
+        for (index, range, converted) in replacements {
+            let Some(converted) = converted else { continue; };
+            let start = match range.start.0.checked_add_signed(shift) {
+                Some(value) => value,
+                None => { self.editor_changed(Err(crate::editor::EditError::InvalidRange), window, cx); return; }
+            };
+            let end = match range.end.0.checked_add_signed(shift) {
+                Some(value) => value,
+                None => { self.editor_changed(Err(crate::editor::EditError::InvalidRange), window, cx); return; }
+            };
+            if let Err(error) = edits.change_bytes(&mut bytes, start..end, &converted) {
+                self.editor_changed(Err(error), window, cx);
                 return;
             }
-        };
-        match crate::converter::transform_bytes(&selected, operation, self.editor().line_ending(), configuration) {
-            Ok(bytes) => {
-                let revision = self.editor().document().text_revision();
-                let result = self.editor_mut().replace_selection_bytes(&bytes).and_then(|()| {
-                    self.editor_mut().document_mut().select_after_edit(Selection {
-                        anchor: range.start,
-                        head: ByteOffset(range.start.0 + bytes.len()),
-                    }, &revision)
-                });
-                self.editor_changed(result, window, cx);
-                self.editor_focus.focus(window, cx);
-            }
-            Err(error) => self.converter_prompt("Converter plugin", &error.to_string(), window, cx),
+            let old_len = end - start;
+            let new_len = converted.len();
+            next_selections.map_edit(start, old_len, 0);
+            next_selections.map_edit(start, 0, new_len);
+            shift += new_len as isize - old_len as isize;
+            converted_spans.push((index, start, new_len));
         }
+        let mut final_ranges = next_selections.ranges().to_vec();
+        for (index, start, new_len) in converted_spans {
+            final_ranges[index].selection = Selection {
+                anchor: ByteOffset(start),
+                head: ByteOffset(start + new_len),
+            };
+            final_ranges[index].anchor_virtual = 0;
+            final_ranges[index].head_virtual = 0;
+        }
+        let result = self.editor_mut().commit_prepared_bytes(bytes, next_selections, edits).map(|()| {
+            self.editor_mut().document_mut().set_multi_selection_ranges(&final_ranges);
+        });
+        self.editor_changed(result, window, cx);
+        self.editor_focus.focus(window, cx);
     }
 
     pub(super) fn render_converter_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {

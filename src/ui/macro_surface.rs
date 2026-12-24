@@ -142,9 +142,12 @@ impl MatrixWindow {
         }
         self.macro_playing = true;
         self.macro_dialogs.executing_step = true;
+        self.editor_error = None;
         self.editor_mut().begin_undo_action();
         for step in steps {
-            self.play_macro_step(step, window, cx);
+            if self.play_macro_step(step, window, cx).is_err() {
+                break;
+            }
         }
         self.editor_mut().end_undo_action();
         self.macro_playing = false;
@@ -180,11 +183,12 @@ impl MatrixWindow {
             cx.notify();
             return;
         }
-        let snapshot = self.editor().display_snapshot();
-        let line =
-            snapshot.byte_to_line_idx(self.editor().selection().head.0, ropey::LineType::LF_CR);
+        let bytes = self.editor().document().byte_snapshot();
+        let line = bytes
+            .line_index(self.editor().selection().head.0)
+            .unwrap_or(0);
         let tracker = MacroLibrary::validate_steps(&steps).and_then(|_| {
-            RepeatTracker::new(mode, snapshot.len_lines(ropey::LineType::LF_CR), line)
+            RepeatTracker::new(mode, bytes.line_count(), line)
         });
         let tracker = match tracker {
             Ok(tracker) => tracker,
@@ -243,16 +247,20 @@ impl MatrixWindow {
         let mut finished = false;
         for _ in 0..32 {
             let step = run.steps[run.next_step].clone();
-            self.play_macro_step(step, window, cx);
+            if self.play_macro_step(step, window, cx).is_err() {
+                finished = true;
+                break;
+            }
             run.next_step += 1;
             if run.next_step == run.steps.len() {
                 run.next_step = 0;
-                let snapshot = self.editor().display_snapshot();
-                let line = snapshot
-                    .byte_to_line_idx(self.editor().selection().head.0, ropey::LineType::LF_CR);
+                let bytes = self.editor().document().byte_snapshot();
+                let line = bytes
+                    .line_index(self.editor().selection().head.0)
+                    .unwrap_or(0);
                 if !run
                     .tracker
-                    .complete_iteration(snapshot.len_lines(ropey::LineType::LF_CR), line)
+                    .complete_iteration(bytes.line_count(), line)
                 {
                     finished = true;
                     break;
@@ -304,7 +312,8 @@ impl MatrixWindow {
         self.finish_macro_repeat(Some("Cancelled"), cx);
     }
 
-    fn play_macro_step(&mut self, step: MacroStep, window: &mut Window, cx: &mut Context<Self>) {
+    fn play_macro_step(&mut self, step: MacroStep, window: &mut Window, cx: &mut Context<Self>) -> Result<(), ()> {
+        self.editor_error = None;
         match step {
             MacroStep::Scintilla { message, wparam: _, lparam: _ } => {
                 self.execute_scintilla_shortcut(message, window, cx)
@@ -349,7 +358,7 @@ impl MatrixWindow {
             MacroStep::Bookmark(command) => self.bookmark_command(command, window, cx),
             step => {
                 let result = match step {
-                    MacroStep::ReplaceSelection(text) => self.editor_mut().insert_text(&text),
+                    MacroStep::ReplaceSelection(text) => self.editor_mut().type_text(&text),
                     MacroStep::Newline => {
                         let eol = self.editor().line_ending().as_str();
                         self.editor_mut().insert_text(eol)
@@ -366,19 +375,38 @@ impl MatrixWindow {
                     }
                     MacroStep::GoToLine(row) => {
                         let document = self.editor().document();
-                        let position = if row >= document.line_count() {
+                        let line_count = document.line_count();
+                        let target_line = row.min(line_count.saturating_sub(1));
+                        let position = if row >= line_count {
                             Ok(ByteOffset(document.len_bytes()))
                         } else {
                             document.line_start(row)
                         };
                         position.and_then(|head| {
+                            self.ensure_editor_line_visible(target_line);
                             self.editor_mut().select(Selection { anchor: head, head })
                         })
                     }
-                    _ => return,
+                    MacroStep::GoToOffset(offset) => {
+                        let bytes = self.editor().document().byte_snapshot();
+                        let clamped = offset.min(bytes.len());
+                        let head = bytes
+                            .move_position_outside_char(clamped, false, true)
+                            .map(ByteOffset)
+                            .map_err(|error| crate::editor::EditError::Storage(error.to_string()));
+                        head.and_then(|head| {
+                            let line = bytes
+                                .line_index(head.0)
+                                .map_err(|error| crate::editor::EditError::Storage(error.to_string()))?;
+                            self.ensure_editor_line_visible(line);
+                            self.editor_mut().select(Selection { anchor: head, head })
+                        })
+                    }
+                    _ => return Ok(()),
                 };
                 self.editor_changed(result, window, cx);
             }
         }
+        if self.editor_error.is_some() { Err(()) } else { Ok(()) }
     }
 }

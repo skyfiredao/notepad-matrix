@@ -169,6 +169,7 @@ impl MatrixWindow {
     }
 
     fn copy_hash_result(&mut self, algorithm: HashAlgorithm, files: bool, cx: &mut Context<Self>) {
+        if files && self.hash_state.files[algorithm.index()].busy { return; }
         let field = if files { &self.hash_state.files[algorithm.index()].result }
             else { &self.hash_state.text[algorithm.index()].result };
         let text = field.read(cx).text();
@@ -198,6 +199,8 @@ impl MatrixWindow {
                     Ok(response) => {
                         if let Some(directory) = response.directory { state.directory = directory; }
                         if let Some(paths) = response.selection {
+                            state.paths.update(cx, |field, cx| field.set_text("", cx));
+                            state.result.update(cx, |field, cx| field.set_text("", cx));
                             state.message = Some(Text::resource("matrix-hash-calculating", "Calculating digest…"));
                             cx.notify();
                             Some(paths)
@@ -223,6 +226,9 @@ impl MatrixWindow {
                 if result.replace {
                     state.paths.update(cx, |field, cx| field.set_text(&result.paths, cx));
                     state.result.update(cx, |field, cx| field.set_text(&result.results, cx));
+                } else {
+                    state.paths.update(cx, |field, cx| field.set_text("", cx));
+                    state.result.update(cx, |field, cx| field.set_text("", cx));
                 }
                 cx.notify();
             }) { eprintln!("Hash file results lost their owner: {error}"); }

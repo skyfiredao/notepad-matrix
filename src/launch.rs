@@ -4,10 +4,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use crate::editor::{ColumnPosition, Selection};
-use crate::files::{ByteFormatCodePage, DiskFile};
+use crate::files::{ByteFormatCodePage, DiskFile, UnicodeFormat, Utf8Format};
 use crate::syntax::Language;
 use crate::workspace::{CloseDisposition, Workspace};
-use ropey::LineType;
 
 #[derive(Clone, Debug, Default)]
 pub struct LaunchOptions {
@@ -15,8 +14,10 @@ pub struct LaunchOptions {
     pub no_session: bool,
     pub multi_instance: bool,
     pub open_session: bool,
+    pub open_as_document: bool,
     pub language: Option<Language>,
     pub byte_code_page: Option<ByteFormatCodePage>,
+    pub unicode_format: Option<UnicodeFormat>,
     pub udl_name: Option<String>,
     pub line: Option<usize>,
     pub column: Option<usize>,
@@ -299,8 +300,9 @@ impl LaunchOptions {
         let document = buffer.editor.document();
         let caret = document.selection().head;
         let line = document
-            .text_snapshot()
-            .byte_to_line_idx(caret.0, LineType::LF_CR);
+            .byte_snapshot()
+            .line_index(caret.0)
+            .map_err(|error| io::Error::other(error.to_string()))?;
         let column = document
             .display_column(caret, workspace.active_tab_width())
             .map_err(|error| io::Error::other(error.to_string()))?;
@@ -309,8 +311,14 @@ impl LaunchOptions {
             no_session: true,
             multi_instance: true,
             open_session: false,
+            open_as_document: true,
             language: Some(buffer.language()),
             byte_code_page: buffer.byte_code_page(),
+            unicode_format: buffer
+                .byte_code_page()
+                .is_none()
+                .then(|| file.explicit_unicode_format())
+                .flatten(),
             udl_name: if matches!(buffer.language(), Language::UserDefined(_)) {
                 Some(workspace.udl_language_name(buffer.language()).ok_or_else(|| invalid("Current user-defined language is not in the workspace registry"))?.to_owned())
             } else { None },
@@ -376,7 +384,13 @@ impl LaunchOptions {
         use std::os::unix::ffi::OsStrExt;
         let arguments = self.arguments()?.into_iter().map(|argument| argument.as_bytes().to_vec()).collect::<Vec<_>>();
         let (bookmarks, access) = crate::file_access::transfer(&self.files)?;
-        Ok((serde_json::json!({"arguments":arguments,"codepage":self.byte_code_page.map(ByteFormatCodePage::value),"bookmarks":bookmarks}), access))
+        let unicode_format = self.unicode_format.map(|format| match format {
+            UnicodeFormat::Utf8(Utf8Format::Plain) => "utf8",
+            UnicodeFormat::Utf8(Utf8Format::Bom) => "utf8-bom",
+            UnicodeFormat::Utf16LeBom => "utf16-le",
+            UnicodeFormat::Utf16BeBom => "utf16-be",
+        });
+        Ok((serde_json::json!({"arguments":arguments,"codepage":self.byte_code_page.map(ByteFormatCodePage::value),"unicode_format":unicode_format,"open_as_document":self.open_as_document,"bookmarks":bookmarks}), access))
     }
 
     #[cfg(unix)]
@@ -386,6 +400,14 @@ impl LaunchOptions {
         let mut options = Self::parse(arguments.into_iter().map(OsString::from_vec))?;
         if payload.is_object() {
             options.byte_code_page = ByteFormatCodePage::from_value(&payload["codepage"])?;
+            options.unicode_format = match payload["unicode_format"].as_str() {
+                Some("utf8") => Some(UnicodeFormat::Utf8(Utf8Format::Plain)),
+                Some("utf8-bom") => Some(UnicodeFormat::Utf8(Utf8Format::Bom)),
+                Some("utf16-le") => Some(UnicodeFormat::Utf16LeBom),
+                Some("utf16-be") => Some(UnicodeFormat::Utf16BeBom),
+                _ => None,
+            };
+            options.open_as_document = payload["open_as_document"].as_bool().unwrap_or(false);
             if crate::file_access::sandboxed() { crate::file_access::receive(&payload["bookmarks"])?; }
         } else if crate::file_access::sandboxed() {
             return Err(invalid("sandbox launch request has no file access bookmarks"));
@@ -449,11 +471,7 @@ impl LaunchOptions {
                 let line = self
                     .line
                     .map_or_else(
-                        || {
-                            document
-                                .text_snapshot()
-                                .byte_to_line_idx(current.0, LineType::LF_CR)
-                        },
+                        || document.byte_snapshot().line_index(current.0).unwrap_or(0),
                         |line| line.saturating_sub(1),
                     )
                     .min(document.line_count().saturating_sub(1));
@@ -485,6 +503,8 @@ impl LaunchOptions {
         if let Some(codepage) = self.byte_code_page {
             ByteFormatCodePage::from_value(&codepage.value())?;
             DiskFile::load_selected_encoding(path, Some(codepage))
+        } else if let Some(unicode_format) = self.unicode_format {
+            DiskFile::load_selected_encoding_with_format(path, Some(unicode_format), None)
         } else {
             DiskFile::load_buffer_with_preferences(path, settings)
         }

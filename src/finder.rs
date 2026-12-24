@@ -33,7 +33,7 @@ fn copy_result_lines<'a>(lines: impl Iterator<Item = &'a FoundLine>) -> String {
     let mut text = String::new();
     let mut previous = None;
     for line in lines {
-        let caption = line.caption.split('\0').next().unwrap_or_default();
+        let caption = line.caption.as_str();
         if previous == Some(caption) {
             continue;
         }
@@ -54,6 +54,8 @@ pub struct FoundDocument {
     pub lines: Vec<FoundLine>,
     pub hits: usize,
     pub collapsed: bool,
+    pub buffer_id: Option<crate::workspace::BufferId>,
+    pub revision: Option<Arc<()>>,
 }
 
 pub struct Search {
@@ -77,6 +79,7 @@ pub(crate) struct SearchBatch {
 pub(crate) struct SearchCompletion {
     pub searched: usize,
     pub selection_scope: bool,
+    pub cancelled: bool,
     pub errors: Vec<String>,
     pub search_error: Option<String>,
 }
@@ -141,7 +144,12 @@ impl Results {
         search.hits += batch.found.hits;
         if batch.first {
             search.documents.push(FoundDocument {
-                name: batch.found.name, lines: Vec::new(), hits: 0, collapsed: false,
+                name: batch.found.name,
+                lines: Vec::new(),
+                hits: 0,
+                collapsed: false,
+                buffer_id: batch.found.buffer_id,
+                revision: batch.found.revision,
             });
             if !search.collapsed { rows.push(Row::Document(0, search.documents.len() - 1)); }
         }
@@ -171,6 +179,9 @@ impl Results {
             let collapsed = search.collapsed;
             *search = finish_search(query, std::mem::take(&mut search.documents), completion.searched,
                 completion.selection_scope, options, completion.errors);
+            if completion.cancelled {
+                search.title.push_str(" (Cancelled)");
+            }
             search.collapsed = collapsed;
             search.search_error = completion.search_error;
             if !collapsed { errors.extend((0..search.errors.len()).map(|index| Row::Error(0, index))); }
@@ -398,10 +409,14 @@ impl ResultLineFilter {
         let paths = &self.paths;
         let mut found = Vec::new();
         let mut hits = 0;
+        let mut searched = 0;
+        let mut cancelled = false;
         for (index, path) in paths.iter().enumerate() {
             if control.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                cancelled = true;
                 break;
             }
+            searched += 1;
             let Some(mut source) = load(path) else {
                 if let Some(progress) = control.progress {
                     progress.record(index + 1, hits);
@@ -426,19 +441,17 @@ impl ResultLineFilter {
             }
             let mut matches = matches?;
             if match_line_numbers && !matches.is_empty() {
-                let source_lines = self.lines.get(path).map_or(&[][..], Vec::as_slice);
-                let mut from = 0;
+                let source_lines: std::collections::BTreeSet<usize> = self
+                    .lines
+                    .get(path)
+                    .map_or(&[][..], Vec::as_slice)
+                    .iter()
+                    .copied()
+                    .collect();
                 matches.retain(|range| {
-                    let Ok(line) = doc.bytes.line_index(range.start.0).map(|line| line + 1) else { return false; };
-                    if let Some(index) = source_lines[from..]
-                        .iter()
-                        .position(|&source| source == line)
-                    {
-                        from += index;
-                        true
-                    } else {
-                        false
-                    }
+                    doc.bytes
+                        .line_index(range.start.0)
+                        .is_ok_and(|line| source_lines.contains(&(line + 1)))
                 });
             }
             if !matches.is_empty() {
@@ -449,7 +462,10 @@ impl ResultLineFilter {
                 progress.record(index + 1, hits);
             }
         }
-        let mut result = finish_search(query, found, paths.len(), false, options, Vec::new());
+        let mut result = finish_search(query, found, searched, false, options, Vec::new());
+        if cancelled {
+            result.title.push_str(" [Cancelled]");
+        }
         if match_line_numbers {
             result
                 .title
@@ -1115,7 +1131,7 @@ impl<'a> FoundLines<'a> {
         self.size = 0;
         SearchBatch { document: index, first, join_previous: self.join_previous,
             found: FoundDocument { name: name.to_owned(), lines: std::mem::take(&mut self.lines),
-                hits: std::mem::take(&mut self.hits), collapsed: false } }
+                hits: std::mem::take(&mut self.hits), collapsed: false, buffer_id: None, revision: None } }
     }
 }
 
@@ -1131,6 +1147,8 @@ fn found_document(
         lines: found.lines,
         hits: matches.len(),
         collapsed: false,
+        buffer_id: None,
+        revision: None,
     }
 }
 

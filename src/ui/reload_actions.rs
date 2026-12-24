@@ -15,6 +15,14 @@ impl MatrixWindow {
     }
 
     pub(super) fn request_reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.request_reload_inner(false, window, cx);
+    }
+
+    pub(super) fn request_external_reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.request_reload_inner(true, window, cx);
+    }
+
+    fn request_reload_inner(&mut self, always_confirm: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.macro_interaction_blocked() {
             return;
         }
@@ -30,7 +38,7 @@ impl MatrixWindow {
         self.menu_input(MenuEvent::Dismiss, window, cx);
         self.reload_target = Some(self.workspace.active().id());
         self.reload_choice_yes = true;
-        if self.workspace.active().is_modified() {
+        if always_confirm || self.workspace.active().is_modified() {
             self.reload_dialog = true;
             self.close_focus.focus(window, cx);
             cx.notify();
@@ -79,13 +87,17 @@ impl MatrixWindow {
             return;
         };
         let path = file.path().to_owned();
-        let byte_code_page = self.workspace.active().byte_code_page();
+        let byte_code_page = file.byte_code_page();
+        let requested_unicode = byte_code_page
+            .is_none()
+            .then(|| file.explicit_unicode_format())
+            .flatten();
         self.file_busy = true;
         let executor = cx.background_executor().clone();
         cx.notify();
         cx.spawn_in(window, async move |view, cx| {
             let loaded = executor
-                .spawn(async move { crate::files::DiskFile::load_with_code_page(&path, byte_code_page) })
+                .spawn(async move { crate::files::DiskFile::load_selected_encoding_with_format(&path, requested_unicode, byte_code_page) })
                 .await;
             if let Err(error) = view.update_in(cx, |view, window, cx| {
                 view.file_busy = false;
@@ -95,23 +107,24 @@ impl MatrixWindow {
                     view.finish_recovery_reload(window, cx);
                     return;
                 }
-                let result = loaded.and_then(|(file, text)| {
+                let result = loaded.and_then(|(file, bytes)| {
                     if !view.cancel_view_composition(window, cx) {
                         return Err(io::Error::other(
                             "could not cancel native composition before reload",
                         ));
                     }
                     view.workspace
-                        .reload_buffer(
+                        .reload_buffer_bytes(
                             id,
                             file,
-                            &text,
+                            bytes,
                             crate::workspace::CloseDisposition::DiscardConfirmed,
                         )
                         .map_err(|error| io::Error::other(error.to_string()))
                 });
                 match result {
                     Ok(()) => {
+                        view.editor_chrome.view_state.hidden.remove(&id);
                         view.initialize_active_change_history();
                         let top_line = view.editor_top_line;
                         view.reset_active_view(window, cx);

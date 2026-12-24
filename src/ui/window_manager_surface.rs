@@ -99,14 +99,15 @@ fn text_order(left: &str, right: &str) -> Ordering {
     while l < left.len() && r < right.len() {
         if (48..=57).contains(&left[l]) && (48..=57).contains(&right[r]) {
             let (start_l, start_r) = (l, r);
-            let (mut a, mut b) = (0_i32, 0_i32);
-            while l < left.len() && (48..=57).contains(&left[l]) {
-                a = a.saturating_mul(10).saturating_add(i32::from(left[l] - 48)); l += 1;
-            }
-            while r < right.len() && (48..=57).contains(&right[r]) {
-                b = b.saturating_mul(10).saturating_add(i32::from(right[r] - 48)); r += 1;
-            }
-            let order = a.cmp(&b).then_with(|| (r - start_r).cmp(&(l - start_l)));
+            while l < left.len() && (48..=57).contains(&left[l]) { l += 1; }
+            while r < right.len() && (48..=57).contains(&right[r]) { r += 1; }
+            let mut sig_l = start_l;
+            while sig_l < l && left[sig_l] == 48 { sig_l += 1; }
+            let mut sig_r = start_r;
+            while sig_r < r && right[sig_r] == 48 { sig_r += 1; }
+            let order = (l - sig_l).cmp(&(r - sig_r))
+                .then_with(|| left[sig_l..l].cmp(&right[sig_r..r]))
+                .then_with(|| (r - start_r).cmp(&(l - start_l)));
             if !order.is_eq() { return order; }
         } else {
             let fold = |ch: u16| if (65..=90).contains(&ch) { ch + 32 } else { ch };
@@ -217,7 +218,7 @@ impl MatrixWindow {
                 crate::syntax::Language::NormalText => "normal".into(),
                 crate::syntax::Language::Json => "json".into(),
                 crate::syntax::Language::Builtin(id) => crate::languages::catalog().ok().and_then(|catalog| catalog.by_id(id)).map(|profile| profile.name.clone()).unwrap_or_default(),
-                crate::syntax::Language::UserDefined(_) => String::new(),
+                crate::syntax::Language::UserDefined(id) => self.udl.registry.definition(id).map(|definition| definition.name.clone()).unwrap_or_default(),
             };
             Some(Row { id: *id, name, path, full_path, language, size: buffer.editor.document().len_bytes(),
                 modified: buffer.window_modified_time(), dirty: buffer.is_modified(), read_only: buffer.editor.document().is_read_only() })
@@ -233,6 +234,10 @@ impl MatrixWindow {
         if self.window_manager.cursor.is_some_and(|id| !live.contains(&id)) { self.window_manager.cursor = None; }
         if self.window_manager.anchor.is_some_and(|id| !live.contains(&id)) { self.window_manager.anchor = None; }
         self.window_manager.rows = rows;
+    }
+
+    pub(super) fn cancel_window_manager_batch(&mut self) {
+        self.window_manager.batch = None;
     }
 
     pub(super) fn sync_window_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -295,6 +300,14 @@ impl MatrixWindow {
             let Some(error) = self.editor_error.clone() else { return; };
             let failure = self.window_manager.save_errors.entry(pending.id).or_insert_with(|| SaveFailure { name: pending.name, errors: Vec::new() });
             failure.errors.push(error);
+            cx.notify();
+        } else if self
+            .workspace
+            .buffers()
+            .iter()
+            .any(|buffer| buffer.id() == pending.id && !buffer.is_modified())
+            && self.window_manager.save_errors.remove(&pending.id).is_some()
+        {
             cx.notify();
         }
     }
@@ -397,7 +410,8 @@ impl MatrixWindow {
             3 => crate::workspace::TabSort::Size, 4 => crate::workspace::TabSort::Modified,
             _ => crate::workspace::TabSort::Name,
         };
-        self.workspace.sort_tabs(sort, descending);
+        let udl = self.udl.registry.clone();
+        self.workspace.sort_tabs_with_udl(sort, descending, |id| udl.definition(id).map(|def| def.name.clone()));
         self.reset_active_view(window, cx);
         self.refresh_window_manager_rows();
         self.scroll_window_manager_cursor();

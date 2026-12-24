@@ -125,11 +125,13 @@ impl CompletionResult {
 }
 
 pub(crate) fn prefix_matches(word: &[u8], prefix: &[u8], ignore_case: bool) -> bool {
-    if ignore_case {
-        word.get(..prefix.len()).is_some_and(|word| word.eq_ignore_ascii_case(prefix))
-    } else {
-        word.starts_with(prefix)
+    if !ignore_case {
+        return word.starts_with(prefix);
     }
+    if let (Ok(word_str), Ok(prefix_str)) = (std::str::from_utf8(word), std::str::from_utf8(prefix)) {
+        return word_str.to_lowercase().starts_with(&prefix_str.to_lowercase());
+    }
+    word.get(..prefix.len()).is_some_and(|word| word.eq_ignore_ascii_case(prefix))
 }
 
 impl IntelligenceCatalog {
@@ -282,24 +284,26 @@ impl IntelligenceCatalog {
         };
         let _access = crate::file_access::directory(&directory)
             .map_err(|error| IntelligenceError(format!("Path completion directory: {error}")))?;
+        let file_prefix = if resolved_path.is_dir() { "" } else { &raw[last..] };
         let entries = match std::fs::read_dir(&directory) {
             Ok(entries) => entries,
             Err(_) => return Ok(CompletionResult { replace_range: range, candidates: Vec::new(), auto_insert: false }),
         };
         let mut candidates = Vec::new();
-        for entry in entries.take(2000) {
+        for entry in entries {
             let entry = entry
                 .map_err(|error| IntelligenceError(format!("path completion entry: {error}")))?;
             let name = entry.file_name();
-            let is_directory = entry
-                .file_type()
-                .map_err(|error| IntelligenceError(error.to_string()))?
-                .is_dir();
+            use std::os::unix::ffi::OsStrExt;
+            if !file_prefix.is_empty() && !prefix_matches(name.as_bytes(), file_prefix.as_bytes(), true) {
+                continue;
+            }
+            let is_directory = std::fs::metadata(entry.path())
+                .map_or_else(|_| entry.file_type().is_ok_and(|kind| kind.is_dir()), |metadata| metadata.is_dir());
             let mut value = directory_text.as_bytes().to_vec();
             if !value.ends_with(b"/") && !value.is_empty() {
                 value.push(b'/');
             }
-            use std::os::unix::ffi::OsStrExt;
             value.extend_from_slice(name.as_bytes());
             if is_directory {
                 value.push(b'/');
@@ -309,6 +313,9 @@ impl IntelligenceCatalog {
                 bytes: value,
                 kind: if is_directory { CompletionKind::Directory } else { CompletionKind::File },
             });
+            if candidates.len() >= 2000 {
+                break;
+            }
         }
         Ok(CompletionResult {
             replace_range: range,
@@ -324,16 +331,17 @@ pub fn path_context(
 ) -> Result<Option<(Range<usize>, String)>, IntelligenceError> {
     if caret > text.len() { return Err(IntelligenceError("The caret is outside the document".into())); }
     let raw = text.slice(caret.saturating_sub(260)..caret).map_err(|error| IntelligenceError(error.to_string()))?.to_vec();
-    let raw = &raw[..raw.iter().position(|&byte| byte == 0).unwrap_or(raw.len())];
-    let input = String::from_utf8_lossy(raw);
-    let start = input.char_indices().rev().find_map(|(at, ch)| {
-        if ch != '/' { return None; }
-        if at == 0 || input[..at].chars().next_back().is_some_and(|ch| ch.is_ascii_whitespace() || "\"'(".contains(ch)) {
+    let after_nul = raw.iter().rposition(|&byte| byte == 0).map_or(0, |pos| pos + 1);
+    let raw = &raw[after_nul..];
+    let start = raw.iter().enumerate().rev().find_map(|(at, &byte)| {
+        if byte != b'/' { return None; }
+        if at == 0 || matches!(raw[at - 1], b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b'(') {
             Some(at)
         } else { None }
     });
     Ok(start.map(|at| {
-        let path = input[at..].to_owned();
-        (caret.saturating_sub(path.encode_utf16().count())..caret, path)
+        let path = String::from_utf8_lossy(&raw[at..]).into_owned();
+        let len = raw.len() - at;
+        (caret.saturating_sub(len)..caret, path)
     }))
 }

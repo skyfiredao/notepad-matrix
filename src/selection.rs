@@ -233,7 +233,7 @@ impl SelectionSet {
         self.rectangular = false;
     }
 
-    pub(super) fn deduplicate(&mut self) {
+    pub(crate) fn deduplicate(&mut self) {
         let mut i = 0;
         while i < self.ranges.len() {
             let mut j = i + 1;
@@ -351,7 +351,6 @@ impl super::Document {
         let mut core = super::lock(&self.core);
         let mut candidate = core.current.bytes.clone();
         let mut edits = super::LineEdits::default();
-        let mut value = String::new();
         let mut ranges: Vec<_> = selections
             .ranges
             .iter()
@@ -368,14 +367,20 @@ impl super::Document {
                 .map(|range| range.selection.range())
                 .collect()
         };
+        let mut raw_lines = Vec::with_capacity(copied.len());
+        let mut raw_value = Vec::new();
         for range in &copied {
-            value.push_str(&core.text_in(range.clone())?);
+            let chunk = candidate
+                .slice(range.start.0..range.end.0)
+                .map_err(|error| EditError::Storage(error.to_string()))?
+                .to_vec();
             if rectangular {
-                value.push_str(eol);
+                raw_lines.push(chunk);
+            } else {
+                raw_value.extend_from_slice(&chunk);
             }
         }
-        value = crate::clipboard::convert_line_endings(&value, eol);
-        if value.is_empty() {
+        if (rectangular && raw_lines.iter().all(Vec::is_empty)) || (!rectangular && raw_value.is_empty()) {
             return Ok(false);
         }
         let mut target = position.0;
@@ -388,12 +393,12 @@ impl super::Document {
             }
         }
         let selected = if rectangular {
-            super::column::insert_rectangle(
+            super::column::insert_rectangle_bytes(
                 &mut candidate,
                 &mut edits,
                 ByteOffset(target),
                 0,
-                &value,
+                &raw_lines,
                 tab_width,
                 eol,
             )?;
@@ -402,10 +407,10 @@ impl super::Document {
                 head: ByteOffset(target),
             }
         } else {
-            edits.change_bytes(&mut candidate, target..target, value.as_bytes())?;
+            edits.change_bytes(&mut candidate, target..target, &raw_value)?;
             Selection {
                 anchor: ByteOffset(target),
-                head: ByteOffset(target + value.len()),
+                head: ByteOffset(target + raw_value.len()),
             }
         };
         core.editing_view = std::sync::Arc::downgrade(&self.selection);

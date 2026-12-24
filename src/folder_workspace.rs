@@ -21,7 +21,10 @@ pub fn relocate_open_paths(workspace: &mut Workspace, from: &Path, to: &Path) ->
             } else {
                 to.join(suffix)
             };
-            file.relocate_path(path);
+            file.relocate_path(path.clone());
+            if !buffer.language_is_explicit() {
+                buffer.set_detected_language(crate::syntax::Language::from_path(&path));
+            }
             relocated += 1;
         }
     }
@@ -63,17 +66,33 @@ impl FolderMutation {
                 })?;
                 let _access = crate::file_access::directory(parent)?;
                 let target = child_path(parent, &name)?;
+                let source_meta = fs::symlink_metadata(&path)?;
+                let mut same_file = false;
                 match fs::symlink_metadata(&target) {
-                    Ok(_) => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::AlreadyExists,
-                            "Destination already exists",
-                        ));
+                    Ok(target_meta) => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::MetadataExt;
+                            same_file = (source_meta.dev(), source_meta.ino()) == (target_meta.dev(), target_meta.ino())
+                                && path.file_name().is_some_and(|source_name| source_name.to_string_lossy().eq_ignore_ascii_case(&name));
+                        }
+                        if !same_file {
+                            return Err(io::Error::new(
+                                io::ErrorKind::AlreadyExists,
+                                "Destination already exists",
+                            ));
+                        }
                     }
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(error) => return Err(error),
                 }
-                rename_without_overwrite(&path, &target)?;
+                if same_file {
+                    if path != target {
+                        fs::rename(&path, &target)?;
+                    }
+                } else {
+                    rename_without_overwrite(&path, &target)?;
+                }
                 Ok(target)
             }
             Self::Trash { path } => {
@@ -197,6 +216,7 @@ struct MetadataStamp {
     directory: bool,
     link: bool,
     target: Option<PathBuf>,
+    target_directory: Option<bool>,
 }
 
 #[derive(Default)]
@@ -279,6 +299,11 @@ impl FolderWatch {
                         } else {
                             None
                         },
+                        target_directory: if metadata.file_type().is_symlink() {
+                            fs::metadata(&path).ok().map(|target_meta| target_meta.is_dir())
+                        } else {
+                            None
+                        },
                     }),
                     Err(error) if error.kind() == io::ErrorKind::NotFound => None,
                     Err(error) => return Err(error),
@@ -303,7 +328,7 @@ pub fn existing_buffer(workspace: &Workspace, path: &Path) -> Option<BufferId> {
     let canonical = crate::file_access::existing(path)
         .and_then(|_access| fs::canonicalize(path)).ok();
     workspace.buffers().iter().find_map(|buffer| {
-        let opened = buffer.disk_file.as_ref()?.path();
+        let opened = buffer.disk_file.as_ref().filter(|file| !file.is_placeholder())?.path();
         (opened == path
             || canonical.as_ref().is_some_and(|target| {
                 opened == target || crate::file_access::existing(opened)
@@ -326,12 +351,22 @@ pub fn dropped_folder_files(paths: Vec<PathBuf>) -> io::Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     let mut visited = BTreeSet::new();
     while let Some(path) = pending.pop() {
-        let _access = crate::file_access::existing(&path)?;
-        let metadata = fs::metadata(&path)?;
+        let Ok(_access) = crate::file_access::existing(&path) else {
+            continue;
+        };
+        let Ok(metadata) = fs::metadata(&path) else {
+            continue;
+        };
         if metadata.is_file() { files.push(path); continue; }
         if !metadata.is_dir() { continue; }
-        if !visited.insert(fs::canonicalize(&path)?) { continue; }
-        let mut children = fs::read_dir(&path)?.map(|entry| entry.map(|entry| entry.path())).collect::<io::Result<Vec<_>>>()?;
+        let Ok(canonical) = fs::canonicalize(&path) else {
+            continue;
+        };
+        if !visited.insert(canonical) { continue; }
+        let Ok(entries) = fs::read_dir(&path) else {
+            continue;
+        };
+        let mut children = entries.filter_map(|entry| entry.ok().map(|entry| entry.path())).collect::<Vec<_>>();
         children.sort();
         pending.extend(children.into_iter().rev());
     }
@@ -625,7 +660,13 @@ impl FolderWorkspace {
         Ok(())
     }
 
-    fn select_add_root(&mut self, path: &Path) -> io::Result<()> {
+    pub fn add_root_deferred(&mut self, path: &Path) -> io::Result<()> {
+        self.select_add_root(path)?;
+        self.visible = true;
+        Ok(())
+    }
+
+    pub fn select_add_root(&mut self, path: &Path) -> io::Result<()> {
         let _access = crate::file_access::directory(path)?;
         let path = fs::canonicalize(path)?;
         if !fs::metadata(&path)?.is_dir() {
@@ -770,6 +811,95 @@ impl FolderWorkspace {
         self.refresh_cancellable(&AtomicBool::new(false));
     }
 
+    pub fn expand_all(&mut self) {
+        let cancel = AtomicBool::new(false);
+        self.entries.clear();
+        self.errors.clear();
+        let roots: Vec<_> = self.roots().map(PathBuf::from).collect();
+        for root in roots {
+            let _access = match crate::file_access::existing(&root) {
+                Ok(access) => access,
+                Err(error) => {
+                    self.errors.push(format!("{}: {error}", root.display()));
+                    continue;
+                }
+            };
+            match fs::symlink_metadata(&root) {
+                Ok(metadata) if metadata.is_dir() => {
+                    self.scan_inner(
+                        FolderEntry {
+                            path: root.clone(),
+                            depth: 0,
+                            kind: EntryKind::Directory,
+                        },
+                        &cancel,
+                        true,
+                    );
+                }
+                Ok(_) => self
+                    .errors
+                    .push(format!("{}: root is no longer a directory", root.display())),
+                Err(error) => self.errors.push(format!("{}: {error}", root.display())),
+            }
+        }
+    }
+
+    pub fn locate_tree_path(&self, target: &Path) -> Option<PathBuf> {
+        let target_canonical = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+        if self.roots().any(|root| target.starts_with(root)) {
+            return Some(target.to_path_buf());
+        }
+        if self.roots().any(|root| target_canonical.starts_with(root)) {
+            return Some(target_canonical);
+        }
+        if !self.follow_links {
+            return None;
+        }
+        let mut pending: Vec<PathBuf> = self.roots().map(PathBuf::from).collect();
+        pending.reverse();
+        let mut visited = BTreeSet::new();
+        while let Some(dir) = pending.pop() {
+            let Ok(dir_canon) = fs::canonicalize(&dir) else { continue; };
+            if !visited.insert(dir_canon) {
+                continue;
+            }
+            let Ok(children) = fs::read_dir(&dir) else { continue; };
+            let mut rows: Vec<(bool, bool, PathBuf)> = Vec::new();
+            for child in children.flatten() {
+                let path = child.path();
+                let Ok(kind) = child.file_type() else { continue; };
+                let is_link = kind.is_symlink();
+                let is_dir = kind.is_dir() || (is_link && fs::metadata(&path).is_ok_and(|meta| meta.is_dir()));
+                rows.push((is_dir, is_link, path));
+            }
+            rows.sort_by(|a, b| (!a.0, &a.2).cmp(&(!b.0, &b.2)));
+            for &(is_dir, is_link, ref path) in &rows {
+                if is_link
+                    && let Ok(canon) = fs::canonicalize(path)
+                {
+                    if canon == target_canonical {
+                        return Some(path.clone());
+                    }
+                    if is_dir
+                        && !visited.contains(&canon)
+                        && let Ok(suffix) = target_canonical.strip_prefix(&canon)
+                    {
+                        let candidate = path.join(suffix);
+                        if fs::canonicalize(&candidate).ok().as_deref() == Some(target_canonical.as_path()) {
+                            return Some(candidate);
+                        }
+                    }
+                }
+            }
+            for (is_dir, _, path) in rows.into_iter().rev() {
+                if is_dir {
+                    pending.push(path);
+                }
+            }
+        }
+        None
+    }
+
     fn refresh_cancellable(&mut self, cancel: &AtomicBool) -> bool {
         if cancel.load(Ordering::Relaxed) {
             return false;
@@ -787,13 +917,14 @@ impl FolderWorkspace {
             };
             match fs::symlink_metadata(&root) {
                 Ok(metadata) if metadata.is_dir() => {
-                    if !self.scan(
+                    if !self.scan_inner(
                         FolderEntry {
                             path: root.clone(),
                             depth: 0,
                             kind: EntryKind::Directory,
                         },
                         cancel,
+                        false,
                     ) {
                         return false;
                     }
@@ -807,7 +938,7 @@ impl FolderWorkspace {
         !cancel.load(Ordering::Relaxed)
     }
 
-    fn scan(&mut self, root: FolderEntry, cancel: &AtomicBool) -> bool {
+    fn scan_inner(&mut self, root: FolderEntry, cancel: &AtomicBool, expand_all: bool) -> bool {
         let mut pending = vec![root];
         let mut visited = BTreeSet::new();
         while let Some(row) = pending.pop() {
@@ -816,6 +947,9 @@ impl FolderWorkspace {
             }
             let directory = row.path.clone();
             let depth = row.depth;
+            if expand_all && row.kind == EntryKind::Directory {
+                self.expanded.insert(directory.clone());
+            }
             let expanded = row.kind == EntryKind::Directory && self.expanded.contains(&directory);
             self.entries.push(row);
             if !expanded {

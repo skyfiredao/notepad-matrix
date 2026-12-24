@@ -168,6 +168,7 @@ impl MatrixWindow {
         if !discard && self.projects.model.panel(0).is_ok_and(|panel| panel.dirty()) {
             self.projects.pending_workspace_path = Some(path);
             self.projects.panels[0].confirm = Some((ProjectCommand::Open,None));
+            self.show_panel(crate::panel_layout::PanelId::Project1, window, cx);
             cx.notify();
             return;
         }
@@ -280,12 +281,18 @@ impl MatrixWindow {
             ProjectCommand::New | ProjectCommand::Open | ProjectCommand::Reload
         ) && panel.dirty()
         {
+            if index == 0 && self.projects.pending_workspace_path.take().is_some() {
+                self.finish_project_workspace_open(false);
+            }
             self.projects.panels[index].confirm = Some((command, selected));
             cx.notify();
             return;
         }
         if command == ProjectCommand::Remove {
             if selected.is_some() {
+                if index == 0 && self.projects.pending_workspace_path.take().is_some() {
+                    self.finish_project_workspace_open(false);
+                }
                 self.projects.panels[index].confirm = Some((command, selected));
             }
             cx.notify();
@@ -470,7 +477,7 @@ impl MatrixWindow {
         let Some((command, selected)) = self.projects.panels[index].confirm.take() else {
             return;
         };
-        if index == 0 && let Some(path) = self.projects.pending_workspace_path.take() {
+        if index == 0 && command == ProjectCommand::Open && let Some(path) = self.projects.pending_workspace_path.take() {
             if discard { self.load_project_workspace_path_guarded(path,true,window,cx); }
             else { self.finish_project_workspace_open(false); }
             cx.notify();
@@ -533,19 +540,76 @@ impl MatrixWindow {
                     }
                     let panel = view.projects.model.panel_mut(index)?;
                     if command == ProjectCommand::Open {
-                        panel.load(&paths[0], discard)?;
-                        view.clear_project_transients(index);
+                        let mut candidate = view.projects.model.panel(index)?.clone();
+                        let path = paths[0].clone();
+                        crate::file_access::selected(&path)?;
+                        view.projects.picker_pending = true;
+                        view.file_busy = true;
+                        let executor = cx.background_executor().clone();
+                        cx.spawn(async move |view, cx| {
+                            let loaded = executor
+                                .spawn(async move {
+                                    candidate.load(&path, discard)?;
+                                    Ok::<_, io::Error>(candidate)
+                                })
+                                .await;
+                            if let Err(error) = view.update(cx, |view, cx| {
+                                view.projects.picker_pending = false;
+                                view.file_busy = false;
+                                let result = loaded.and_then(|candidate| {
+                                    let panel = view.projects.model.panel_mut(index)?;
+                                    let visible = panel.visible;
+                                    *panel = candidate;
+                                    panel.visible = visible;
+                                    view.clear_project_transients(index);
+                                    Ok(())
+                                });
+                                view.project_result(index, result, cx);
+                            }) {
+                                eprintln!("Project workspace open lost its document: {error}");
+                            }
+                        })
+                        .detach();
+                        return Ok(());
+                    }
+                    if command == ProjectCommand::AddFolder {
+                        let parent = parent.ok_or_else(|| io::Error::other("No project selected"))?;
+                        let mut candidate = view.projects.model.panel(index)?.clone();
+                        let path = paths[0].clone();
+                        crate::file_access::selected(&path)?;
+                        view.projects.picker_pending = true;
+                        view.file_busy = true;
+                        let executor = cx.background_executor().clone();
+                        cx.spawn(async move |view, cx| {
+                            let added = executor
+                                .spawn(async move {
+                                    candidate.add_folder(parent, &path)?;
+                                    Ok::<_, io::Error>(candidate)
+                                })
+                                .await;
+                            if let Err(error) = view.update(cx, |view, cx| {
+                                view.projects.picker_pending = false;
+                                view.file_busy = false;
+                                let result = added.and_then(|candidate| {
+                                    let panel = view.projects.model.panel_mut(index)?;
+                                    let visible = panel.visible;
+                                    *panel = candidate;
+                                    panel.visible = visible;
+                                    Ok(())
+                                });
+                                view.project_result(index, result, cx);
+                            }) {
+                                eprintln!("Project folder import lost its document: {error}");
+                            }
+                        })
+                        .detach();
                         return Ok(());
                     }
                     let parent = parent.ok_or_else(|| io::Error::other("No project selected"))?;
                     let mut candidate = panel.clone();
                     for path in paths {
                         crate::file_access::selected(&path)?;
-                        if command == ProjectCommand::AddFolder {
-                            candidate.add_folder(parent, &path)?;
-                        } else {
-                            candidate.add_file(parent, &path)?;
-                        }
+                        candidate.add_file(parent, &path)?;
                     }
                     *panel = candidate;
                     Ok(())
@@ -585,11 +649,20 @@ impl MatrixWindow {
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
             .unwrap_or_else(|| PathBuf::from("."));
+        let workspace_ext = self.pref_string("workspaceExt", "");
+        let trimmed_ext = workspace_ext.trim().trim_start_matches('.');
+        let valid_ext = !trimmed_ext.is_empty() && !trimmed_ext.contains('/') && !trimmed_ext.contains('\\') && !trimmed_ext.contains('\0');
         let suggested = path
             .as_deref()
             .and_then(std::path::Path::file_name)
             .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| format!("workspace-{}.projects.json", index + 1));
+            .unwrap_or_else(|| {
+                if valid_ext && command != ProjectCommand::Export {
+                    format!("workspace-{}.{trimmed_ext}", index + 1)
+                } else {
+                    format!("workspace-{}.projects.json", index + 1)
+                }
+            });
         self.projects.picker_pending = true;
         self.file_busy = true;
         let prompt = cx.prompt_for_new_path(&directory, Some(&suggested));
@@ -606,9 +679,19 @@ impl MatrixWindow {
                 view.projects.picker_pending = false;
                 view.file_busy = false;
                 let result = result.and_then(|path| {
-                    let Some(path) = path else {
+                    let Some(mut path) = path else {
                         return Ok(());
                     };
+                    if command != ProjectCommand::Export && !workspace_ext.trim().is_empty() && path.extension().is_none() {
+                        let ext = workspace_ext.trim().trim_start_matches('.');
+                        if ext.is_empty() || ext.contains('/') || ext.contains('\\') || ext.contains('\0') {
+                            return Err(io::Error::new(io::ErrorKind::InvalidInput, "工作区扩展名包含无效字符"));
+                        }
+                        path.set_extension(ext);
+                        if std::fs::symlink_metadata(&path).is_ok() {
+                            return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("文件已存在：{}", path.display())));
+                        }
+                    }
                     let panel = view.projects.model.panel_mut(index)?;
                     if command == ProjectCommand::Export {
                         panel.export(&path)
@@ -653,15 +736,8 @@ impl MatrixWindow {
                     self.projects.panels[index].message = None;
                 }
             } else if self.cancel_view_composition(window, cx) {
-                let result = self
-                    .projects
-                    .model
-                    .panel(index)
-                    .and_then(|panel| panel.open_file(id, &mut self.workspace));
-                if result.is_ok() {
-                    self.reset_active_view(window, cx);
-                }
-                self.project_result(index, result, cx);
+                self.projects.panels[index].message = None;
+                self.start_open_paths(vec![path], window, cx);
             }
         } else {
             let result = panel.toggle_expanded(id);

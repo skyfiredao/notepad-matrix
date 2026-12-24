@@ -20,6 +20,7 @@ pub struct FileSearchRequest {
     pub whole_word: bool,
     pub recursive: bool,
     pub hidden_directories: bool,
+    pub detect_encoding: bool,
     pub open_documents: BTreeMap<PathBuf, ByteBuffer>,
 }
 
@@ -105,12 +106,28 @@ pub fn replace_file_list(
 ) -> FileReplaceResults {
     let mut output = FileReplaceResults::default();
     let options = LiteralOptions { mode: request.mode, match_case: request.match_case, whole_word: request.whole_word, wrap: true };
+    if matches!(request.mode, crate::search::SearchMode::Regex { .. })
+        && !request.query.is_empty()
+        && let Err(error) = crate::search::regex_matcher(&request.query, options)
+    {
+        output.search_error = Some(error.to_string());
+        return output;
+    }
+    let root = (!request.directory.as_os_str().is_empty())
+        .then(|| std::fs::canonicalize(&request.directory).ok())
+        .flatten();
     for path in paths {
         if cancel.load(Ordering::Relaxed) { output.cancelled = true; break; }
-        let (file, bytes) = match DiskFile::load_byte_buffer(&path) {
+        let (file, bytes) = match DiskFile::load_byte_buffer_with_detect(&path, request.detect_encoding) {
             Ok(loaded) => loaded,
             Err(error) => { output.errors.push(format!("{}: {error}", path.display())); continue; }
         };
+        if let Some(root) = &root
+            && !file.path().starts_with(root)
+        {
+            output.errors.push(format!("{}: 目标位于所选目录之外，未替换", path.display()));
+            continue;
+        }
         if file.is_read_only() {
             output.errors.push(format!("{}: 文件为只读，未替换", path.display()));
             continue;
@@ -121,11 +138,21 @@ pub fn replace_file_list(
             output.errors.push(format!("{}: {error}", path.display()));
             continue;
         }
-        match editor.replace_all_literal(&request.query, replacement, options) {
-            Ok(count) => {
-                output.replaced += count;
-                if count > 0 && let Err(error) = file.save_unicode(&editor.save_snapshot()) {
-                    output.errors.push(format!("{}: {error}", path.display()));
+        match editor.replace_all_literal_cancellable(&request.query, replacement, options, cancel) {
+            Ok(None) => {
+                output.cancelled = true;
+                break;
+            }
+            Ok(Some(count)) => {
+                if count > 0 {
+                    if cancel.load(Ordering::Relaxed) {
+                        output.cancelled = true;
+                        break;
+                    }
+                    match file.save_unicode(&editor.save_snapshot()) {
+                        Ok(_) => output.replaced += count,
+                        Err(error) => output.errors.push(format!("{}: {error}", path.display())),
+                    }
                 }
             }
             Err(crate::search::ReplaceError::Search(error)) => {
@@ -252,12 +279,16 @@ pub fn discover_files(request: &FileSearchRequest, cancel: &AtomicBool, progress
             return result;
         }
     };
-    discover_directory(&root, 1, &patterns, request, cancel, progress, &mut result);
+    let mut visited = std::collections::BTreeSet::new();
+    if let Ok(canonical) = std::fs::canonicalize(&root) {
+        visited.insert(canonical);
+    }
+    discover_directory(&root, 1, &patterns, request, cancel, progress, &mut visited, &mut result);
     result.cancelled |= cancel.load(Ordering::Relaxed);
     result
 }
 
-fn discover_directory(directory: &Path, level: usize, patterns: &[&str], request: &FileSearchRequest, cancel: &AtomicBool, progress: Option<&FileSearchProgress>, result: &mut FileCandidates) {
+fn discover_directory(directory: &Path, level: usize, patterns: &[&str], request: &FileSearchRequest, cancel: &AtomicBool, progress: Option<&FileSearchProgress>, visited: &mut std::collections::BTreeSet<PathBuf>, result: &mut FileCandidates) {
         if cancel.load(Ordering::Relaxed) {
             result.cancelled = true;
             return;
@@ -287,7 +318,16 @@ fn discover_directory(directory: &Path, level: usize, patterns: &[&str], request
             };
             let path = entry.path();
             match collect_entry(&path, level, patterns, request, &mut result.paths) {
-                Ok(true) => discover_directory(&path, level + 1, patterns, request, cancel, progress, result),
+                Ok(true) => {
+                    match std::fs::canonicalize(&path) {
+                        Ok(canonical) => {
+                            if visited.insert(canonical) {
+                                discover_directory(&path, level + 1, patterns, request, cancel, progress, visited, result);
+                            }
+                        }
+                        Err(error) => result.errors.push(format!("{}: {error}", path.display())),
+                    }
+                }
                 Ok(false) => {},
                 Err(error) => result.errors.push(format!("{}: {error}", path.display())),
             }
@@ -339,9 +379,24 @@ fn search_file_list_controlled(
     mut stream: Option<&mut crate::finder::SearchControl<'_>>,
 ) -> FileSearchResults {
     let mut result = FileSearchResults {
-        files_searched: candidates.len(),
+        files_searched: 0,
         ..Default::default()
     };
+    if matches!(request.mode, crate::search::SearchMode::Regex { .. })
+        && !request.query.is_empty()
+        && let Err(error) = crate::search::regex_matcher(
+            &request.query,
+            LiteralOptions {
+                mode: request.mode,
+                match_case: request.match_case,
+                wrap: false,
+                whole_word: request.whole_word,
+            },
+        )
+    {
+        result.search_error = Some(error.to_string());
+        return result;
+    }
     let total = candidates.len();
     for (index, path) in candidates.into_iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
@@ -352,6 +407,7 @@ fn search_file_list_controlled(
             let hits = stream.as_ref().map_or(result.matches.len(), |control| control.hits);
             progress.record(&path, index, total, hits, false);
         }
+        result.files_searched += 1;
         if let Err(error) = search_file(&path, index, &request, &mut result, opened, updates, stream.as_deref_mut()) {
             if let Some(error) = error.downcast_ref::<crate::search::SearchError>() {
                 result.search_error = Some(error.to_string());
@@ -417,7 +473,7 @@ fn search_file(
         let canonical = path.canonicalize()?;
         match request.open_documents.get(&canonical) {
             Some(bytes) => bytes.clone(),
-            None => DiskFile::load_byte_buffer(path)?.1,
+            None => DiskFile::load_byte_buffer_with_detect(path, request.detect_encoding)?.1,
         }
     };
     if bytes.is_empty() { return Ok(()); }

@@ -21,7 +21,16 @@ impl MatrixWindow {
     }
 
     pub(super) fn source_encoding_enabled(&self, id: u32) -> Option<bool> {
-        crate::codepages::is_encoding_command(id).then_some(!matches!(id, 45004 | 45009))
+        if !crate::codepages::is_encoding_command(id) {
+            return None;
+        }
+        if matches!(id, 45004 | 45009) {
+            return Some(false);
+        }
+        if matches!(id, 45010..=45013) && self.editor().document().is_read_only() {
+            return Some(false);
+        }
+        Some(true)
     }
 
     pub(super) fn select_source_encoding(&mut self, id: u32, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -42,6 +51,9 @@ impl MatrixWindow {
         }
         self.menu_input(MenuEvent::Dismiss, window, cx);
         if matches!(id, 45010..=45013) {
+            if self.editor().document().is_read_only() {
+                return true;
+            }
             if let Some(format) = crate::codepages::unicode_format(id) {
                 self.workspace.active_mut().convert_format(format);
                 self.synchronize_recovery(cx);
@@ -49,13 +61,18 @@ impl MatrixWindow {
             }
             return true;
         }
-        if crate::codepages::codepage(id).is_none() && self.workspace.active().byte_code_page().is_none() {
-            if let Some(format) = crate::codepages::unicode_format(id) {
-                self.workspace.active_mut().select_format(format);
-                self.synchronize_recovery(cx);
-                cx.notify();
-            }
+        if self.source_encoding_checked(id) == Some(true) {
             return true;
+        }
+        if crate::codepages::codepage(id).is_none() && self.workspace.active().byte_code_page().is_none() {
+            if !self.editor().document().is_read_only() {
+                if let Some(format) = crate::codepages::unicode_format(id) {
+                    self.workspace.active_mut().select_format(format);
+                    self.synchronize_recovery(cx);
+                    cx.notify();
+                }
+                return true;
+            }
         }
         if let Some(entry) = crate::codepages::codepage(id) {
             if let Err(error) = ByteFormatCodePage::CodePage(entry.codepage).encode("") {
@@ -119,7 +136,6 @@ impl MatrixWindow {
         }
         self.encoding_state.pending_save = None;
         if committed && self.workspace.active().id() == buffer_id && !self.workspace.active().is_modified() {
-            self.editor_mut().clear_history();
             self.reload_source_encoding(id, window, cx);
         } else {
             self.editor_focus.focus(window, cx);
@@ -134,8 +150,9 @@ impl MatrixWindow {
             return;
         }
         let codepage = crate::codepages::codepage(id).map(|entry| ByteFormatCodePage::CodePage(entry.codepage));
+        let requested_unicode = crate::codepages::unicode_format(id);
         let Some(file) = self.disk_file() else {
-            let format = crate::codepages::unicode_format(id).unwrap_or(UnicodeFormat::Utf8(Utf8Format::Plain));
+            let format = requested_unicode.unwrap_or(UnicodeFormat::Utf8(Utf8Format::Plain));
             self.workspace.active_mut().select_source_byte_format(format, codepage);
             self.synchronize_recovery(cx);
             cx.notify();
@@ -147,7 +164,7 @@ impl MatrixWindow {
         cx.notify();
         cx.spawn_in(window, async move |view, cx| {
             let loaded = executor.spawn(async move {
-                DiskFile::load_selected_encoding(&path, codepage)
+                DiskFile::load_selected_encoding_with_format(&path, requested_unicode, codepage)
             }).await;
             if let Err(error) = view.update_in(cx, |view, window, cx| {
                 view.file_busy = false;
@@ -155,6 +172,10 @@ impl MatrixWindow {
                     view.notify_editor_error("编码切换已取消：当前文档已改变".into(), cx);
                     return;
                 }
+                let bom_ignored = loaded.as_ref().is_ok_and(|(file, _)| {
+                    (codepage.is_some() && file.format() != UnicodeFormat::Utf8(Utf8Format::Plain))
+                        || requested_unicode.is_some_and(|target| file.format() != target)
+                });
                 let result = loaded.and_then(|(file, bytes)| {
                     if !view.cancel_view_composition(window, cx) {
                         return Err(io::Error::other("无法在切换编码前结束输入法组合"));
@@ -164,6 +185,9 @@ impl MatrixWindow {
                 });
                 match result {
                     Ok(()) => {
+                        let buffer_id = view.workspace.active().id();
+                        view.editor_chrome.view_state.hidden.remove(&buffer_id);
+                        view.editor_mut().clear_history();
                         view.initialize_active_change_history();
                         let top_line = view.editor_top_line;
                         view.reset_active_view(window, cx);
@@ -171,6 +195,9 @@ impl MatrixWindow {
                         view.editor_top_line = top_line;
                         view.editor_follow_caret = false;
                         view.synchronize_recovery(cx);
+                        if bom_ignored {
+                            view.notify_editor_error("文件包含 BOM，未采用所选代码页，已按原 Unicode 编码重新加载".into(), cx);
+                        }
                     }
                     Err(error) => view.notify_editor_error(format!("编码切换失败：{error}"), cx),
                 }

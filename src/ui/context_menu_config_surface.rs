@@ -31,7 +31,7 @@ impl MatrixWindow {
                             .ok_or_else(|| io::Error::other("没有可用的私有配置目录"))
                             .and_then(ContextMenu::ensure_file);
                         match path {
-                            Ok(path) => view.start_open_paths(vec![path], window, cx),
+                            Ok(path) => view.start_open_document_paths(vec![path], window, cx),
                             Err(error) => view.notify_editor_error(format!("无法打开 contextMenu.xml：{error}"), cx),
                         }
                     }
@@ -46,6 +46,7 @@ impl MatrixWindow {
     }
 
     pub(super) fn editor_context_menu_entries(&self) -> Vec<ContextMenuEntry> {
-        self.context_menu.entries(self.menu_bar.definitions())
+        self.context_menu
+            .entries_for_locale(self.menu_bar.definitions(), &self.native_locale())
     }
 }

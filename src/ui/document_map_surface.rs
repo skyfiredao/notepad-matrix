@@ -88,6 +88,8 @@ struct MapKey {
     font: String,
     font_size: Pixels,
     style_revision: u64,
+    udl_revision: u64,
+    builtin_style_revision: u64,
     dark: bool,
     tab_width: usize,
     language: crate::syntax::Language,
@@ -141,6 +143,8 @@ impl MatrixWindow {
             wrap: self.editor_word_wrap_enabled(), rows: self.editor_visual_row_count(),
             capacity: self.editor_visible_capacity(), font: self.editor_font_family(),
             font_size: self.editor_font_size(), style_revision: self.style_config.revision(),
+            udl_revision: self.udl.registry.revision(),
+            builtin_style_revision: self.builtin.style_revision,
             dark: self.dark, tab_width: usize::from(self.workspace.active_tab_width()),
             language: self.workspace.active().language(),
             collapsed: self.editor_collapsed_headers(),
@@ -199,6 +203,7 @@ impl MatrixWindow {
         self.editor_follow_caret = false;
         self.editor_scroll_remainder = 0.;
         self.editor_painted_revision = None;
+        self.split_sync_source = Some(self.pane);
         cx.notify();
     }
 
@@ -323,7 +328,7 @@ impl MatrixWindow {
         }
         let y = f32::from(event.position.y - drag.bounds.top());
         self.document_map_navigate(
-            self.document_map.geometry.unwrap_or(drag.geometry).top_line_at(y),
+            drag.geometry.top_line_at(y),
             drag.pane,
             drag.buffer,
             window,

@@ -11,7 +11,7 @@ impl MatrixWindow {
         if matrix_surface::locked() || self.matrix_active() { return false; }
         match id {
             42020 | 42089 => {
-                let tab_width = 4;
+                let tab_width = self.workspace.active_tab_width();
                 let result = self
                     .editor_mut()
                     .document_mut()
@@ -109,10 +109,11 @@ impl MatrixWindow {
                 format!("{clock} {day}")
             }
         };
-        self.editor_mut().begin_undo_action();
-        let result = self.editor_mut().replace_selection_bytes(&[])
-            .and_then(|()| self.editor_mut().add_bytes(text.split('\0').next().unwrap_or_default().as_bytes()));
-        self.editor_mut().end_undo_action();
+        let inserted = text.split('\0').next().unwrap_or_default();
+        if inserted.is_empty() {
+            return;
+        }
+        let result = self.editor_mut().replace_selection_bytes(inserted.as_bytes());
         self.editor_changed(result, window, cx);
     }
 
@@ -238,7 +239,7 @@ impl MatrixWindow {
         let brace = bytes.byte(at)?;
         let projection = self.editor().document().projection();
         let style_at = |at| projection.display_position(ByteOffset(at), crate::byte_projection::Affinity::After)
-            .ok().and_then(|at| self.builtin_brace_style(at.0));
+            .ok().and_then(|at| self.builtin_brace_style(at.0).or_else(|| self.udl_brace_style(at.0)));
         let style = style_at(at);
         let (open, close, forward) = match brace {
             b'{' => (b'{', b'}', true),
@@ -275,23 +276,55 @@ impl MatrixWindow {
             self.editor().document().bookmarked_lines().collect();
         if id == 43050 {
             for line in 0..bytes.line_count() {
-                let result = self.editor_mut().toggle_bookmark(Some(line));
-                self.editor_changed(result, window, cx);
+                if let Err(error) = self.editor_mut().toggle_bookmark(Some(line)) {
+                    self.editor_changed(Err(error), window, cx);
+                    return;
+                }
             }
+            self.editor_changed(Ok(()), window, cx);
             return;
         }
         let editable = !self.editor().document().is_read_only();
+        if !editable && id != 43019 {
+            return;
+        }
         let paste = if id == 43020 {
-            let Some(text) = clipboard_surface::read_text(cx) else {
-                return;
-            };
-            text.text.split('\0').next().unwrap_or_default().to_owned()
+            match clipboard_surface::read_raw_bytes(cx) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => return,
+                Err(error) => { self.notify_editor_error(error.to_string(), cx); return; }
+            }
         } else {
-            String::new()
+            Vec::new()
         };
-        let mut copied = Vec::new();
+        if matches!(id, 43018 | 43019) {
+            let mut copied = Vec::new();
+            for line in 0..bytes.line_count() {
+                if !bookmarked.contains(&line) {
+                    continue;
+                }
+                let start = match bytes.line_start(line) {
+                    Ok(start) => start,
+                    Err(error) => { self.notify_editor_error(error.to_string(), cx); return; }
+                };
+                let next = if line + 1 < bytes.line_count() {
+                    match bytes.line_start(line + 1) { Ok(next) => next, Err(error) => { self.notify_editor_error(error.to_string(), cx); return; } }
+                } else { bytes.len() };
+                let raw = match bytes.slice(start..next) { Ok(raw) => raw.to_vec(), Err(error) => { self.notify_editor_error(error.to_string(), cx); return; } };
+                copied.push(raw);
+            }
+            let combined: Vec<u8> = copied.into_iter().flatten().collect();
+            if let Err(error) = clipboard_surface::write_raw_bytes(&combined, false, cx) {
+                self.notify_editor_error(error.to_string(), cx);
+                return;
+            }
+            if id == 43019 {
+                return;
+            }
+        }
         let mut edits = crate::editor::LineEdits::default();
         let mut selections = self.editor().document().selections();
+        let mut toggled = false;
         for line in (0..bytes.line_count()).rev() {
             let marked = bookmarked.contains(&line);
             if marked != (id != 43051) {
@@ -304,14 +337,12 @@ impl MatrixWindow {
             let next = if line + 1 < bytes.line_count() {
                 match bytes.line_start(line + 1) { Ok(next) => next, Err(error) => { self.notify_editor_error(error.to_string(), cx); return; } }
             } else { bytes.len() };
-            if matches!(id, 43018 | 43019) {
-                let raw = match bytes.slice(start..next) { Ok(raw) => raw.to_vec(), Err(error) => { self.notify_editor_error(error.to_string(), cx); return; } };
-                let raw = &raw[..raw.iter().position(|&byte| byte == 0).unwrap_or(raw.len())];
-                copied.push(String::from_utf8_lossy(raw).into_owned());
-            }
             if marked && matches!(id, 43018 | 43021) {
-                let result = self.editor_mut().toggle_bookmark(Some(line));
-                self.editor_changed(result, window, cx);
+                if let Err(error) = self.editor_mut().toggle_bookmark(Some(line)) {
+                    self.editor_changed(Err(error), window, cx);
+                    return;
+                }
+                toggled = true;
             }
             if editable && id != 43019 {
                 let mut end = next;
@@ -320,7 +351,7 @@ impl MatrixWindow {
                 }
                 selections.map_edit(start, end - start, 0);
                 selections.map_edit(start, 0, paste.len());
-                if let Err(error) = edits.change_bytes(&mut bytes, start..end, paste.as_bytes()) {
+                if let Err(error) = edits.change_bytes(&mut bytes, start..end, &paste) {
                     self.editor_changed(Err(error), window, cx);
                     return;
                 }
@@ -329,10 +360,8 @@ impl MatrixWindow {
         if editable && id != 43019 {
             let result = self.editor_mut().commit_prepared_bytes(bytes, selections, edits);
             self.editor_changed(result, window, cx);
-        }
-        if matches!(id, 43018 | 43019) {
-            copied.reverse();
-            clipboard_surface::write_text(copied.concat(), cx);
+        } else if toggled {
+            self.editor_changed(Ok(()), window, cx);
         }
     }
 }
@@ -340,85 +369,72 @@ impl MatrixWindow {
 pub(super) fn format_custom_date_time(format: &str, now: &objc2_foundation::NSDate) -> String {
     use objc2_foundation::{NSDateFormatter, NSString};
 
-    fn pass(format: &str, time: bool, field: &impl Fn(&str) -> String) -> String {
-        let mut output = String::new();
-        let mut chars = format.chars().peekable();
-        let mut quoted = false;
-        while let Some(ch) = chars.next() {
-            if ch == '\'' {
-                if chars.peek() == Some(&'\'') {
-                    chars.next();
-                    output.push('\'');
-                } else {
-                    quoted = !quoted;
-                }
-                continue;
-            }
-            if quoted {
-                output.push(ch);
-                continue;
-            }
-            let mut count = 1;
-            while chars.peek() == Some(&ch) {
-                chars.next();
-                count += 1;
-            }
-            let token = if time {
-                match (ch, count) {
-                    ('h', 1) => Some("h"), ('h', _) => Some("hh"),
-                    ('H', 1) => Some("H"), ('H', _) => Some("HH"),
-                    ('m', 1) => Some("m"), ('m', _) => Some("mm"),
-                    ('s', 1) => Some("s"), ('s', _) => Some("ss"),
-                    _ => None,
-                }
-            } else {
-                match (ch, count) {
-                    ('d', 1) => Some("d"), ('d', 2) => Some("dd"),
-                    ('d', 3) => Some("EEE"), ('d', _) => Some("EEEE"),
-                    ('M', 1) => Some("M"), ('M', 2) => Some("MM"),
-                    ('M', 3) => Some("MMM"), ('M', _) => Some("MMMM"),
-                    ('y', 1 | 2) => Some("yy"), ('y', _) => Some("yyyy"),
-                    ('g', _) => Some("G"),
-                    _ => None,
-                }
-            };
-            if let Some(token) = token {
-                let value = field(token);
-                if !time && ch == 'y' && count == 1 {
-                    let value = value.trim_start_matches('0');
-                    output.push_str(if value.is_empty() { "0" } else { value });
-                } else {
-                    output.push_str(&value);
-                }
-            } else {
-                output.extend(std::iter::repeat_n(ch, count));
-            }
-        }
-        output
-    }
-
     let formatter = NSDateFormatter::new();
     let field = |token: &str| {
         formatter.setDateFormat(Some(&NSString::from_str(token)));
         formatter.stringFromDate(now).to_string()
     };
-    let escaped = format.replace('t', "\u{1}");
-    let time = pass(&escaped, true, &field);
-    if time.encode_utf16().count() >= 260 { return String::new(); }
-    let date = pass(&time, false, &field);
-    if date.encode_utf16().count() >= 260 { return String::new(); }
-    let midday = field("a");
     let mut output = String::new();
-    let mut chars = date.chars().peekable();
+    let mut chars = format.chars().peekable();
+    let mut quoted = false;
     while let Some(ch) = chars.next() {
-        if ch != '\u{1}' {
-            output.push(ch);
-        } else if chars.peek() == Some(&'\u{1}') {
-            chars.next();
-            output.push_str(&midday);
-        } else if let Some(initial) = midday.chars().next() {
-            output.push(initial);
+        if ch == '\'' {
+            if chars.peek() == Some(&'\'') {
+                chars.next();
+                output.push('\'');
+            } else {
+                quoted = !quoted;
+            }
+            continue;
         }
+        if quoted {
+            output.push(ch);
+            continue;
+        }
+        let mut count = 1;
+        while chars.peek() == Some(&ch) {
+            chars.next();
+            count += 1;
+        }
+        if ch == 't' {
+            let midday = field("a");
+            if count >= 2 {
+                output.push_str(&midday);
+            } else if let Some(initial) = midday.chars().next() {
+                output.push(initial);
+            }
+            continue;
+        }
+        let token = match (ch, count) {
+            ('h', 1) => Some("h"), ('h', _) => Some("hh"),
+            ('H', 1) => Some("H"), ('H', _) => Some("HH"),
+            ('m', 1) => Some("m"), ('m', _) => Some("mm"),
+            ('s', 1) => Some("s"), ('s', _) => Some("ss"),
+            ('d', 1) => Some("d"), ('d', 2) => Some("dd"),
+            ('d', 3) => Some("EEE"), ('d', _) => Some("EEEE"),
+            ('M', 1) => Some("M"), ('M', 2) => Some("MM"),
+            ('M', 3) => Some("MMM"), ('M', _) => Some("MMMM"),
+            ('y', 1 | 2) => Some("yy"), ('y', _) => Some("yyyy"),
+            ('g', _) => Some("G"),
+            _ => None,
+        };
+        if let Some(token) = token {
+            let value = field(token);
+            if ch == 'y' && count == 1 {
+                let value = value.trim_start_matches('0');
+                output.push_str(if value.is_empty() { "0" } else { value });
+            } else {
+                output.push_str(&value);
+            }
+        } else {
+            output.extend(std::iter::repeat_n(ch, count));
+        }
+        if output.encode_utf16().count() >= 260 {
+            return String::new();
+        }
+    }
+    if output.encode_utf16().count() >= 260 {
+        return String::new();
     }
     output
 }

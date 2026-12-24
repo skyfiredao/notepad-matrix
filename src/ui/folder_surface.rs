@@ -25,6 +25,7 @@ pub(super) struct FolderState {
     tree_focus: FocusHandle,
     command_input: Option<gpui::Entity<text_field::TextField>>,
     command_kind: Option<FolderEditKind>,
+    command_target: Option<PathBuf>,
     context_menu: Option<(gpui::Point<gpui::Pixels>, Option<PathBuf>)>,
     context_focus: FocusHandle,
     context_selected: usize,
@@ -181,6 +182,7 @@ impl FolderState {
             tree_focus: cx.focus_handle(),
             command_input: None,
             command_kind: None,
+            command_target: None,
             context_menu: None,
             context_focus: cx.focus_handle(),
             context_selected: 0,
@@ -400,6 +402,7 @@ impl MatrixWindow {
         });
         self.folder.command_input = Some(input);
         self.folder.command_kind = Some(kind);
+        self.folder.command_target = self.folder_selected_path();
         cx.notify();
     }
 
@@ -410,7 +413,7 @@ impl MatrixWindow {
         let (Some(kind), Some(input), Some(path)) = (
             self.folder.command_kind,
             self.folder.command_input.as_ref(),
-            self.folder_selected_path(),
+            self.folder.command_target.clone(),
         ) else {
             return;
         };
@@ -464,6 +467,7 @@ impl MatrixWindow {
                                 &path,
                             );
                             view.folder.tree.relocate_paths(&from, &path);
+                            view.projects.model.relocate_paths(&from, &path);
                         }
                         view.folder.selected = Some(path);
                         view.folder.command_input = None;
@@ -931,7 +935,7 @@ impl MatrixWindow {
         let locate = if matches!(command, FolderTreeCommand::Locate) {
             let Some(file) = self.workspace.active().disk_file.as_ref() else { return; };
             let path = file.path().to_path_buf();
-            if !self.folder.tree.roots().any(|root| path.starts_with(root)) {
+            if !self.folder.tree.follow_links() && !self.folder.tree.roots().any(|root| path.starts_with(root)) {
                 return;
             }
             Some(path)
@@ -939,49 +943,62 @@ impl MatrixWindow {
             None
         };
         let mut tree = self.folder.tree.clone();
+        let expected_follow_links = tree.follow_links();
         let target = locate.clone();
         self.pause_folder_watch();
         self.file_busy = true;
         let worker = cx.background_executor().spawn(async move {
-            let mut state = tree.snapshot()?;
-            let mut expanded: std::collections::BTreeSet<PathBuf> =
-                serde_json::from_value(state["expanded"].clone()).map_err(io::Error::other)?;
+            let mut located_path = None;
             match command {
                 FolderTreeCommand::Locate => {
-                    if let Some(path) = &target {
-                        for parent in path.ancestors().skip(1) {
+                    if let Some(path) = &target
+                        && let Some(tree_path) = tree.locate_tree_path(path)
+                    {
+                        let mut state = tree.snapshot()?;
+                        let mut expanded: std::collections::BTreeSet<PathBuf> =
+                            serde_json::from_value(state["expanded"].clone()).map_err(io::Error::other)?;
+                        for parent in tree_path.ancestors().skip(1) {
                             if tree.roots().any(|root| parent.starts_with(root)) {
                                 expanded.insert(parent.to_path_buf());
                             }
                         }
+                        state["expanded"] = serde_json::to_value(&expanded).map_err(io::Error::other)?;
+                        let follow = tree.follow_links();
+                        tree = FolderWorkspace::restore(&state)?;
+                        tree.set_follow_links(follow);
+                        tree.refresh();
+                        located_path = Some(tree_path);
                     }
                 }
-                FolderTreeCommand::FoldAll => expanded.clear(),
-                FolderTreeCommand::ExpandAll => {}
-            }
-            state["expanded"] = serde_json::to_value(&expanded).map_err(io::Error::other)?;
-            tree = FolderWorkspace::restore(&state)?;
-            tree.refresh();
-            if matches!(command, FolderTreeCommand::ExpandAll) {
-                loop {
-                    let previous = expanded.len();
-                    expanded.extend(tree.entries().iter()
-                        .filter(|entry| entry.kind == EntryKind::Directory)
-                        .map(|entry| entry.path.clone()));
-                    if expanded.len() == previous { break; }
-                    state["expanded"] = serde_json::to_value(&expanded).map_err(io::Error::other)?;
+                FolderTreeCommand::FoldAll => {
+                    let mut state = tree.snapshot()?;
+                    state["expanded"] = serde_json::json!([]);
+                    let follow = tree.follow_links();
                     tree = FolderWorkspace::restore(&state)?;
+                    tree.set_follow_links(follow);
                     tree.refresh();
                 }
+                FolderTreeCommand::ExpandAll => {
+                    tree.expand_all();
+                }
             }
-            Ok::<_, io::Error>(tree)
+            Ok::<_, io::Error>((tree, located_path))
         });
         self.folder.operation_task = Some(cx.spawn_in(window, async move |view, cx| {
             let result = worker.await;
             if let Err(error) = view.update_in(cx, |view, window, cx| {
                 view.file_busy = false;
-                let completed = result.is_ok();
-                view.folder.finish_scan(result);
+                if view.folder.tree.follow_links() != expected_follow_links {
+                    view.resume_folder_watch(window, cx);
+                    cx.notify();
+                    return;
+                }
+                let (scan_result, located_path) = match result {
+                    Ok((tree, located_path)) => (Ok(tree), located_path),
+                    Err(error) => (Err(error), None),
+                };
+                let completed = scan_result.is_ok();
+                view.folder.finish_scan(scan_result);
                 if completed && matches!(command, FolderTreeCommand::FoldAll)
                     && let Some(selected) = view.folder.selected.as_ref()
                 {
@@ -989,7 +1006,7 @@ impl MatrixWindow {
                         .find(|path| view.folder.tree.entries().iter().any(|entry| entry.path == *path))
                         .map(PathBuf::from);
                 }
-                if completed && let Some(path) = locate
+                if completed && let Some(path) = located_path.or(locate)
                     && let Some(index) = view.folder.tree.entries().iter().position(|entry| entry.path == path)
                 {
                     view.folder.selected = Some(path);
@@ -1091,8 +1108,11 @@ impl MatrixWindow {
                 }
             }
             FolderCommand::FollowLinks => {
-                self.folder.tree.set_follow_links(!self.folder.tree.follow_links());
-                self.scan_workspace_folder(window, cx);
+                let next = !self.folder.tree.follow_links();
+                if !self.set_preference("isFawSymlinkAllowed", serde_json::Value::Bool(next), window, cx) {
+                    self.folder.tree.set_follow_links(next);
+                    self.scan_workspace_folder(window, cx);
+                }
             }
         }
         cx.notify();

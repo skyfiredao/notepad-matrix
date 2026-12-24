@@ -1,4 +1,5 @@
 !Cargo.lock
 !*.json
-/target/
-/dist/
+out
+build.sh
+target

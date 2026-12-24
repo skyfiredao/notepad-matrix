@@ -625,6 +625,7 @@ pub(super) struct State {
     recovery_options: Option<crate::recovery::RecoveryOptions>,
     pub(super) placeholder_decision_pending: bool,
     pub(super) loaded_session_path: Option<PathBuf>,
+    pub(super) loaded_session_baseline: Option<(PathBuf, Vec<u8>)>,
     pub(super) launch_no_session: bool,
     pub(super) startup_multi_instance: i64,
     pub(super) startup_finished: bool,
@@ -648,6 +649,7 @@ pub(super) struct State {
     performance_blur: Option<gpui::Subscription>,
     uri_field: Option<NativeUriField>,
     uri_value: Option<String>,
+    uri_draft: Option<String>,
     uri_task: Option<gpui::Task<()>>,
     backup_path: Entity<text_field::TextField>,
     backup_path_value: String,
@@ -676,6 +678,7 @@ impl State {
             recovery_options: None,
             placeholder_decision_pending: false,
             loaded_session_path: None,
+            loaded_session_baseline: None,
             launch_no_session: false,
             startup_multi_instance: 0,
             startup_finished: false,
@@ -699,6 +702,7 @@ impl State {
             performance_blur: None,
             uri_field: None,
             uri_value: None,
+            uri_draft: None,
             uri_task: None,
             backup_path: cx.new(|cx| text_field::TextField::compact("备份路径","pref-backup-root-path",cx).without_history_arrow().with_read_only()),
             backup_path_value: String::new(),
@@ -741,6 +745,7 @@ impl MatrixWindow {
         if self.preferences.files.uri_value.as_deref() != Some(value.as_str()) {
             if !self.set_preference("uriCustomizedSchemes",json!(value),window,cx) { return false; }
             self.preferences.files.uri_value = Some(value);
+            self.preferences.files.uri_draft = None;
         }
         true
     }
@@ -748,7 +753,8 @@ impl MatrixWindow {
     fn preferences_uri_schemes(&mut self,enabled: bool,window: &mut Window,cx: &mut Context<Self>) -> AnyElement {
         let value = self.pref_string("uriCustomizedSchemes",URI_SCHEMES);
         if self.preferences.files.uri_field.is_none() {
-            match NativeUriField::new(&value) {
+            let initial = self.preferences.files.uri_draft.as_deref().unwrap_or(&value);
+            match NativeUriField::new(initial) {
                 Ok(field) => self.preferences.files.uri_field = Some(field),
                 Err(error) => {
                     self.notify_editor_error(format!("URI 输入框无法创建: {error}"),cx);
@@ -998,7 +1004,11 @@ fn at(x: f32, y: f32, w: f32, h: f32) -> gpui::Div {
 impl MatrixWindow {
     pub(super) fn render_preferences_files(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if page != Page::CloudLinks && self.preferences.files.uri_field.is_some() {
-            self.flush_uri_schemes(window,cx);
+            if !self.flush_uri_schemes(window, cx) {
+                self.preferences.files.uri_draft = self.preferences.files.uri_field.as_ref().and_then(NativeUriField::value);
+            } else {
+                self.preferences.files.uri_draft = None;
+            }
             self.preferences.files.uri_field = None;
             self.preferences.files.uri_task = None;
         }

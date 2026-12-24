@@ -25,14 +25,25 @@ pub(super) fn has_default_viewer(path: &std::path::Path) -> bool {
 fn move_file(
     from: &std::path::Path,
     to: &std::path::Path,
-    expected: Option<&std::fs::Metadata>,
+    expected_source: Option<&std::fs::Metadata>,
+    expected_target: Option<&std::fs::Metadata>,
 ) -> io::Result<()> {
     let _source_access = crate::file_access::directory(from.parent().unwrap_or_else(|| std::path::Path::new(".")))?;
     let _target_access = crate::file_access::directory(to.parent().unwrap_or_else(|| std::path::Path::new(".")))?;
+    if let Some(expected_source) = expected_source {
+        let current_source = std::fs::symlink_metadata(from)?;
+        if current_source.dev() != expected_source.dev()
+            || current_source.ino() != expected_source.ino()
+            || current_source.len() != expected_source.len()
+            || current_source.modified()? != expected_source.modified()?
+        {
+            return Err(io::Error::other("源文件在确认后已改变，请重新操作"));
+        }
+    }
     let manager = NSFileManager::defaultManager();
     let source = file_url(from)?;
     let target = file_url(to)?;
-    let result = if let Some(expected) = expected {
+    let result = if let Some(expected) = expected_target {
         let current = std::fs::symlink_metadata(to)?;
         if current.dev() != expected.dev()
             || current.ino() != expected.ino()
@@ -122,7 +133,7 @@ impl MatrixWindow {
                     .disk_file()
                     .and_then(|file| file.path().parent())
                     .map(PathBuf::from)
-                    && let Err(error) = self.folder.tree.add_root(&directory)
+                    && let Err(error) = self.folder.tree.add_root_deferred(&directory)
                 {
                     self.notify_editor_error(format!("无法打开文件夹工作区：{error}"), cx);
                     return;
@@ -197,6 +208,9 @@ impl MatrixWindow {
             .disk_file()
             .filter(|file| file.path().is_file())
             .cloned();
+        let expected_source = original
+            .as_ref()
+            .and_then(|file| std::fs::symlink_metadata(file.path()).ok());
         let others = self
             .workspace
             .buffers()
@@ -247,7 +261,7 @@ impl MatrixWindow {
                     let file = executor
                         .spawn(async move {
                             let access = crate::file_access::directory(target.parent().unwrap_or_else(|| std::path::Path::new(".")))?;
-                            move_file(&source, &target, expected.as_ref())?;
+                            move_file(&source, &target, expected_source.as_ref(), expected.as_ref())?;
                             file.after_move(&target, access)
                         })
                         .await?;
@@ -273,6 +287,7 @@ impl MatrixWindow {
                                 &to,
                             );
                             view.folder.tree.relocate_paths(&from, &to);
+                            view.projects.model.relocate_paths(&from, &to);
                             if let Some(buffer) = view
                                 .workspace
                                 .buffers_mut()
@@ -307,6 +322,11 @@ impl MatrixWindow {
         let Some(path) = self.disk_file().map(|file| file.path().to_path_buf()) else {
             return;
         };
+        #[cfg(unix)]
+        let expected_identity = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::symlink_metadata(&path).ok().map(|meta| (meta.dev(), meta.ino()))
+        };
         let id = self.workspace.active().id();
         let description = format!(
             "文件“{}”将移到废纸篓，并关闭两个编辑区中的此文档。继续？",
@@ -335,6 +355,14 @@ impl MatrixWindow {
                 }
                 executor
                     .spawn(async move {
+                        #[cfg(unix)]
+                        if let Some(expected) = expected_identity {
+                            use std::os::unix::fs::MetadataExt;
+                            let current = std::fs::symlink_metadata(&path)?;
+                            if (current.dev(), current.ino()) != expected {
+                                return Err(io::Error::other("文件在确认期间已被替换，已取消移到废纸篓"));
+                            }
+                        }
                         let url = file_url(&path)?;
                         NSFileManager::defaultManager()
                             .trashItemAtURL_resultingItemURL_error(&url, None)

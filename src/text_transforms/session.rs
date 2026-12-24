@@ -178,16 +178,9 @@ fn apply_blank_line(session: &mut EditorSession, above: bool) -> Result<(), Stri
     let row = bytes.line_index(main.head.0).map_err(|error| error.to_string())?;
     let eol = session.line_ending().as_str().as_bytes();
     let position = if above {
-        if row == 0 { 0 } else {
-            let start = line_start_or_end(&bytes, row)?;
-            match start.checked_sub(eol.len()) {
-                Some(position) => position,
-                None if start + 1 == eol.len() => main.head.0,
-                None => return Err("The insertion position is outside the document".to_owned()),
-            }
-        }
+        if row == 0 { 0 } else { line_end(&bytes, row - 1)? }
     } else if row + 1 == bytes.line_count() { bytes.len() }
-    else { line_end(&bytes, row)? + eol.len() };
+    else { line_start_or_end(&bytes, row + 1)? };
     let mut edits = crate::editor::LineEdits::default();
     if !session.is_read_only() {
         edits.change_bytes(&mut bytes, position..position, eol).map_err(|error| error.to_string())?;
@@ -205,35 +198,32 @@ fn apply_any_duplicates(session: &mut EditorSession, last_target: &mut Option<st
     let start = line_start_or_end(&bytes, first)?;
     let end = line_start_or_end(&bytes, last + 1)?;
     let reaches_end = last + 1 == bytes.line_count();
-    let raw = bytes.slice(start..end).map_err(|error| error.to_string())?.to_vec();
-    let decoded = String::from_utf8_lossy(&raw[..raw.iter().position(|&byte| byte == 0).unwrap_or(raw.len())]);
-    let eol = session.line_ending().as_str();
-    let mut values: Vec<_> = decoded.split(eol).map(|line| line.encode_utf16().collect::<Vec<_>>()).collect();
-    if !reaches_end && values.last().is_some_and(Vec::is_empty) { values.pop(); }
-    let count = values.len();
+    let original = bytes.slice(start..end).map_err(|error| error.to_string())?.to_vec();
+    let mut raw_lines = Vec::with_capacity(last - first + 1);
+    for row in first..=last {
+        let line_start = line_start_or_end(&bytes, row)?;
+        let line_stop = line_end(&bytes, row)?;
+        raw_lines.push(bytes.slice(line_start..line_stop).map_err(|error| error.to_string())?.to_vec());
+    }
+    let count = raw_lines.len();
     let mut seen = std::collections::HashSet::new();
-    values.retain(|line| seen.insert(line.clone()));
-    if values.len() == count { return Ok(()); }
-    let joined = join_utf16_lines(&values, &(0..values.len()).collect::<Vec<_>>(), eol, !reaches_end);
-    if joined == decoded { return Ok(()); }
+    raw_lines.retain(|line| seen.insert(line.clone()));
+    if raw_lines.len() == count { return Ok(()); }
+    let eol = session.line_ending().as_str().as_bytes();
+    let mut joined = Vec::new();
+    for (slot, line) in raw_lines.iter().enumerate() {
+        if slot != 0 { joined.extend_from_slice(eol); }
+        joined.extend_from_slice(line);
+    }
+    if !reaches_end { joined.extend_from_slice(eol); }
+    if joined == original { return Ok(()); }
     let mut edits = crate::editor::LineEdits::default();
     selections.map_edit(start, end - start, 0);
     selections.map_edit(start, 0, joined.len());
     *last_target = Some(start as i128..end as i128);
-    edits.change_bytes(&mut bytes, start..end, joined.as_bytes()).map_err(|error| error.to_string())?;
+    edits.change_bytes(&mut bytes, start..end, &joined).map_err(|error| error.to_string())?;
     *last_target = Some(start as i128..(start + joined.len()) as i128);
     session.commit_prepared_bytes(bytes, selections, edits).map_err(|error| error.to_string())
-}
-
-fn join_utf16_lines(lines: &[Vec<u16>], order: &[usize], eol: &str, trailing_eol: bool) -> String {
-    let eol: Vec<_> = eol.encode_utf16().collect();
-    let mut joined = Vec::new();
-    for (slot, &index) in order.iter().enumerate() {
-        if slot != 0 { joined.extend_from_slice(&eol); }
-        joined.extend_from_slice(&lines[index]);
-    }
-    if trailing_eol { joined.extend_from_slice(&eol); }
-    String::from_utf16_lossy(&joined)
 }
 
 fn apply_sort(session: &mut EditorSession, kind: super::Sort, descending: bool, options: &TransformOptions, last_target: &mut Option<std::ops::Range<i128>>) -> Result<(), String> {
@@ -257,12 +247,28 @@ fn apply_sort(session: &mut EditorSession, kind: super::Sort, descending: bool, 
     let start = line_start_or_end(&bytes, first)?;
     let end = line_start_or_end(&bytes, last + 1)?;
     let reaches_end = last + 1 == bytes.line_count();
-    let raw = bytes.slice(start..end).map_err(|error| error.to_string())?.to_vec();
-    let decoded = String::from_utf8_lossy(&raw[..raw.iter().position(|&byte| byte == 0).unwrap_or(raw.len())]);
-    let eol = session.line_ending().as_str();
-    let mut values: Vec<_> = decoded.split(eol).map(|line| line.encode_utf16().collect::<Vec<_>>()).collect();
-    if !reaches_end && values.last().is_some_and(Vec::is_empty) { values.pop(); }
-    let order = match super::sort_order(&values, kind, descending, columns, options.random_seed) {
+    let original = bytes.slice(start..end).map_err(|error| error.to_string())?.to_vec();
+    let mut raw_lines = Vec::with_capacity(last - first + 1);
+    for row in first..=last {
+        let line_start = line_start_or_end(&bytes, row)?;
+        let line_stop = line_end(&bytes, row)?;
+        raw_lines.push(bytes.slice(line_start..line_stop).map_err(|error| error.to_string())?.to_vec());
+    }
+    let values: Vec<Vec<u16>> = raw_lines
+        .iter()
+        .map(|line| {
+            let slice = match columns {
+                SortColumns::Range { from_column, to_column } if to_column != 0 => {
+                    let key_start = from_column.min(line.len());
+                    let key_end = if from_column == to_column { line.len() } else { to_column.min(line.len()) };
+                    &line[key_start..key_end]
+                }
+                _ => line.as_slice(),
+            };
+            String::from_utf8_lossy(slice).encode_utf16().collect()
+        })
+        .collect();
+    let order = match super::sort_order(&values, kind, descending, SortColumns::WholeLine, options.random_seed) {
         Ok(order) => order,
         Err(line) => {
             if has_line_selection {
@@ -271,13 +277,19 @@ fn apply_sort(session: &mut EditorSession, kind: super::Sort, descending: bool, 
             return Err(format!("由于第 {} 行的问题，无法执行数字排序。", first + line + 1));
         }
     };
-    let joined = join_utf16_lines(&values, &order, eol, !reaches_end);
+    let eol = session.line_ending().as_str().as_bytes();
+    let mut joined = Vec::new();
+    for (slot, &index) in order.iter().enumerate() {
+        if slot != 0 { joined.extend_from_slice(eol); }
+        joined.extend_from_slice(&raw_lines[index]);
+    }
+    if !reaches_end { joined.extend_from_slice(eol); }
     let mut edits = crate::editor::LineEdits::default();
-    if joined != decoded { *last_target = Some(start as i128..end as i128); }
-    if joined != decoded && !session.is_read_only() {
+    if joined != original { *last_target = Some(start as i128..end as i128); }
+    if joined != original && !session.is_read_only() {
         selections.map_edit(start, end - start, 0);
         selections.map_edit(start, 0, joined.len());
-        edits.change_bytes(&mut bytes, start..end, joined.as_bytes()).map_err(|error| error.to_string())?;
+        edits.change_bytes(&mut bytes, start..end, &joined).map_err(|error| error.to_string())?;
         *last_target = Some(start as i128..(start + joined.len()) as i128);
     }
     if has_line_selection {
@@ -500,10 +512,7 @@ fn apply_indent(session: &mut EditorSession, forwards: bool, options: &Transform
                     caret + text.len()
                 } else {
                     let target = column.saturating_sub(1) / options.tab_width * options.tab_width;
-                    while bytes.column(caret, options.tab_width).map_err(|error| error.to_string())? > target {
-                        caret = caret.checked_sub(1).ok_or_else(|| "The indentation position is before the document".to_owned())?;
-                    }
-                    caret
+                    bytes.find_column(caret_line, target, options.tab_width).map_err(|error| error.to_string())?
                 };
                 selections.set_range(index, Selection { anchor: ByteOffset(position), head: ByteOffset(position) }.into());
             } else {
@@ -1117,7 +1126,7 @@ fn apply_consecutive_duplicates(session: &mut EditorSession) -> Result<(), Strin
     let mut edits = crate::editor::LineEdits::default();
     let mut first_match = first;
     let mut last_match = first;
-    let mut first_text = String::new();
+    let mut first_raw: Option<Vec<u8>> = None;
     let mut row = first;
     while row <= last {
         let start = bytes.line_start(row).map_err(|error| error.to_string())?;
@@ -1125,16 +1134,14 @@ fn apply_consecutive_duplicates(session: &mut EditorSession) -> Result<(), Strin
             bytes.line_start(row + 1).map_err(|error| error.to_string())?
         } else { bytes.len() };
         let raw = bytes.slice(start..next).map_err(|error| error.to_string())?.to_vec();
-        let end = raw.iter().position(|&byte| byte == 0).unwrap_or(raw.len());
-        let line_text = String::from_utf8_lossy(&raw[..end]).into_owned();
-        if first_text.is_empty() {
+        if first_raw.is_none() {
             first_match = row;
             last_match = row;
-            first_text = line_text;
+            first_raw = Some(raw);
             row += 1;
             continue;
         }
-        if first_text == line_text {
+        if first_raw.as_deref() == Some(raw.as_slice()) {
             last_match = row;
             if row != last { row += 1; continue; }
         }
@@ -1150,7 +1157,7 @@ fn apply_consecutive_duplicates(session: &mut EditorSession) -> Result<(), Strin
             row -= removed;
             last -= removed;
         }
-        first_text = line_text;
+        first_raw = Some(raw);
         first_match = row;
         last_match = row;
         row += 1;
@@ -1161,11 +1168,8 @@ fn apply_consecutive_duplicates(session: &mut EditorSession) -> Result<(), Strin
         let previous_start = line_start_or_end(&bytes, last - 1)?;
         let previous_end = line_end(&bytes, last - 1)?;
         let raw = bytes.slice(start..end).map_err(|error| error.to_string())?.to_vec();
-        let end = raw.iter().position(|&byte| byte == 0).unwrap_or(raw.len());
-        let final_text = String::from_utf8_lossy(&raw[..end]);
         let raw_previous = bytes.slice(previous_start..previous_end).map_err(|error| error.to_string())?.to_vec();
-        let end_previous = raw_previous.iter().position(|&byte| byte == 0).unwrap_or(raw_previous.len());
-        if final_text == String::from_utf8_lossy(&raw_previous[..end_previous]) {
+        if raw == raw_previous {
             let range = previous_start..start;
             selections.map_edit(range.start, range.len(), 0);
             edits.change_bytes(&mut bytes, range, &[]).map_err(|error| error.to_string())?;
@@ -1316,13 +1320,13 @@ fn apply_case(session: &mut EditorSession, case: super::Case, seed: u64, last_ta
         let mut end = range.end.0.checked_add_signed(shift).ok_or_else(|| EditError::InvalidRange.to_string())?;
         if end > start && end - start <= i32::MAX as usize / 2 {
             let raw = bytes.slice(start..end).map_err(|error| error.to_string())?.to_vec();
-            let converted = super::convert_case(&String::from_utf8_lossy(&raw), case, seed);
+            let converted = super::convert_case_bytes(&raw, case, seed);
             if converted.len() <= raw.len() * 2 + 1 {
                 *last_target = Some(start as i128..end as i128);
                 if !session.is_read_only() {
                     working_selections.map_edit(start, end - start, 0);
                     working_selections.map_edit(start, 0, converted.len());
-                    edits.change_bytes(&mut bytes, start..end, converted.as_bytes()).map_err(|error| error.to_string())?;
+                    edits.change_bytes(&mut bytes, start..end, &converted).map_err(|error| error.to_string())?;
                     *last_target = Some(start as i128..(start + converted.len()) as i128);
                 }
                 let delta = isize::try_from(converted.len()).map_err(|_| EditError::InvalidRange.to_string())?

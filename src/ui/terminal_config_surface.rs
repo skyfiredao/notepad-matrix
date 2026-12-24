@@ -416,6 +416,27 @@ impl MatrixWindow {
 
     fn submit_terminal_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(profile) = self.terminal_config.password_profile.clone() else { return; };
+        let profile = match self.terminal_settings() {
+            Ok(settings) => match settings.servers.into_iter().find(|candidate| candidate.id == profile.id) {
+                Some(latest) if latest.host == profile.host && latest.port == profile.port && latest.username == profile.username => latest,
+                Some(_) => {
+                    self.terminal_config.dismiss_password();
+                    self.dismiss_floating(floating_windows::DialogKind::TerminalPassword, window, cx);
+                    self.notify_editor_error("SSH 服务器地址或用户名已变更，请重新连接并输入密码".into(), cx);
+                    return;
+                }
+                None => {
+                    self.terminal_config.dismiss_password();
+                    self.dismiss_floating(floating_windows::DialogKind::TerminalPassword, window, cx);
+                    self.notify_editor_error("SSH 服务器配置已被删除".into(), cx);
+                    return;
+                }
+            },
+            Err(error) => {
+                self.notify_editor_error(error.to_string(), cx);
+                return;
+            }
+        };
         let password = match self.terminal_config.password.as_ref().ok_or_else(|| io::Error::other("密码输入框已关闭")).and_then(PasswordField::take) {
             Ok(password) => password,
             Err(error) => { self.notify_editor_error(error.to_string(), cx); return; }

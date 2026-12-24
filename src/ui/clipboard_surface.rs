@@ -53,8 +53,34 @@ pub(super) fn write_text(text: String, cx: &mut App) {
     cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
 }
 
+pub(super) fn write_raw_bytes(bytes: &[u8], line_copy: bool, cx: &mut App) -> io::Result<()> {
+    if bytes.contains(&0) || std::str::from_utf8(bytes).is_err() {
+        write_scintilla_line_bytes(bytes, line_copy)
+    } else {
+        write_text(String::from_utf8_lossy(bytes).into_owned(), cx);
+        Ok(())
+    }
+}
+
+pub(super) fn read_raw_bytes(cx: &App) -> io::Result<Option<Vec<u8>>> {
+    if let Some((bytes, _)) = read_scintilla_line_bytes()? {
+        return Ok(Some(bytes));
+    }
+    if let Some(payload) = crate::native_binary_clipboard::read(
+        &objc2_app_kit::NSPasteboard::generalPasteboard(),
+    ) {
+        return Ok(Some(payload.bytes));
+    }
+    Ok(read_text(cx).map(|text| text.text.into_bytes()))
+}
+
 pub(super) fn has_text(cx: &App) -> bool {
     match read_scintilla_line_bytes() { Ok(Some(_)) => return true, Ok(None) => {}, Err(error) => eprintln!("Could not read the raw line clipboard marker: {error}") }
+    if crate::native_binary_clipboard::read(
+        &objc2_app_kit::NSPasteboard::generalPasteboard(),
+    ).is_some() {
+        return true;
+    }
     cx.read_from_clipboard().is_some_and(|item| {
         item.entries
             .iter()
@@ -104,12 +130,28 @@ impl MatrixWindow {
             Ok::<_, crate::editor::EditError>((ByteOffset(start)..ByteOffset(end), bytes))
         })();
         let (range, bytes) = match copied { Ok(value) => value, Err(error) => { self.editor_changed(Err(error), window, cx); return; } };
-        if cut {
-            if let Err(error) = self.editor_mut().set_selections(crate::editor::SelectionSet::single(Selection { anchor: range.end, head: range.start })) { self.editor_changed(Err(error), window, cx); return; }
-            if self.editor().is_read_only() { self.editor_changed(Ok(()), window, cx); self.editor_focus.focus(window, cx); return; }
+        if cut && self.editor().is_read_only() {
+            self.editor_focus.focus(window, cx);
+            return;
         }
         if let Err(error) = write_scintilla_line_bytes(&bytes, false) { self.notify_editor_error(error.to_string(), cx); return; }
-        if cut { let result = self.editor_mut().replace_selection_bytes(&[]); self.editor_changed(result, window, cx); }
+        if cut {
+            let mut document = self.editor().document().byte_snapshot();
+            let mut edits = crate::editor::LineEdits::default();
+            let result = edits
+                .change_bytes(&mut document, range.start.0..range.end.0, &[])
+                .and_then(|()| {
+                    self.editor_mut().commit_prepared_bytes(
+                        document,
+                        crate::editor::SelectionSet::single(Selection {
+                            anchor: range.start,
+                            head: range.start,
+                        }),
+                        edits,
+                    )
+                });
+            self.editor_changed(result, window, cx);
+        }
         self.editor_focus.focus(window, cx);
         cx.notify();
         cx.stop_propagation();
@@ -210,10 +252,10 @@ impl MatrixWindow {
         let result = if self.editor().is_read_only() {
             let caret = self.editor().document().selection().range().start;
             self.editor_mut().select(Selection { anchor: caret, head: caret })
-        } else if recorded_length {
-            self.editor_mut().replace_selection_bytes(&[])
-                .and_then(|()| self.editor_mut().add_bytes(bytes))
-        } else { self.editor_mut().replace_selection_bytes(bytes) };
+        } else {
+            let _ = recorded_length;
+            self.editor_mut().replace_selection_bytes(bytes)
+        };
         self.editor_changed(result, window, cx);
         self.editor_focus.focus(window, cx);
     }
@@ -249,10 +291,60 @@ impl MatrixWindow {
             cx.stop_propagation();
             return;
         }
+        let raw_bytes: Option<(Vec<u8>, bool)> = (|| {
+            let selections = self.editor().selections();
+            if selections.is_rectangular() || selections.ranges().len() > 1 {
+                return None;
+            }
+            let bytes = self.editor().document().byte_snapshot();
+            let range = selections.primary().selection.range();
+            let (raw, line_copy) = if range.is_empty() {
+                if !self.line_copy_cut_without_selection {
+                    return None;
+                }
+                let row = bytes.line_index(range.start.0).ok()?;
+                let start = bytes.line_start(row).ok()?;
+                let mut end = if row + 1 < bytes.line_count() {
+                    bytes.line_start(row + 1).ok()?
+                } else {
+                    bytes.len()
+                };
+                while end > start && matches!(bytes.byte(end - 1), Some(b'\r' | b'\n')) {
+                    end -= 1;
+                }
+                let mut raw = bytes.slice(start..end).ok()?.to_vec();
+                raw.extend_from_slice(self.editor().line_ending().as_str().as_bytes());
+                (raw, true)
+            } else {
+                (bytes.slice(range.start.0..range.end.0).ok()?.to_vec(), false)
+            };
+            std::str::from_utf8(&raw).is_err().then_some((raw, line_copy))
+        })();
         let payload = match self.editor().clipboard_payload() {
             Ok(payload) => payload,
             Err(error) => { self.editor_changed(Err(error), window, cx); cx.stop_propagation(); return; }
         };
+        if let Some((raw, line_copy)) = raw_bytes {
+            if let Err(error) = write_scintilla_line_bytes(&raw, line_copy) {
+                self.notify_editor_error(error.to_string(), cx);
+                cx.stop_propagation();
+                return;
+            }
+            if cut && let Err(error) = self.editor_mut().cut_selection() {
+                self.editor_changed(Err(error), window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            self.record_macro_step(crate::macros::MacroStep::Copy { cut });
+            if cut {
+                self.editor_changed(Ok(()), window, cx);
+            }
+            self.editor_focus.focus(window, cx);
+            self.macro_step_pending = false;
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
         if cut && let Err(error) = self.editor_mut().cut_selection() {
             self.editor_changed(Err(error), window, cx);
             cx.stop_propagation();
@@ -295,16 +387,7 @@ impl MatrixWindow {
                         } else { converted.push(bytes[index]); }
                         index += 1;
                     }
-                    let result = (|| {
-                        if self.editor().is_read_only() { return Err(crate::editor::EditError::ReadOnly); }
-                        if line_copy && self.editor().selection().range().is_empty() {
-                            let document = self.editor().document().byte_snapshot();
-                            let line = document.line_index(self.editor().selection().head.0).map_err(|error| crate::editor::EditError::Storage(error.to_string()))?;
-                            let start = document.line_start(line).map_err(|error| crate::editor::EditError::Storage(error.to_string()))?;
-                            self.editor_mut().set_selections(crate::editor::SelectionSet::single(Selection { anchor: ByteOffset(start), head: ByteOffset(start) }))?;
-                        }
-                        self.editor_mut().replace_selection_bytes(&converted)
-                    })();
+                    let result = self.editor_mut().paste_raw_bytes(&converted, line_copy);
                     self.record_macro_step(crate::macros::MacroStep::Paste);
                     self.editor_changed(result, window, cx);
                     self.editor_focus.focus(window, cx);
@@ -319,7 +402,8 @@ impl MatrixWindow {
             && let Some(payload) = read_payload(cx)
         {
             self.record_macro_step(crate::macros::MacroStep::Paste);
-            let result = self.editor_mut().paste_payload(&payload, 4);
+            let tab_width = self.workspace.active_tab_width();
+            let result = self.editor_mut().paste_payload(&payload, tab_width);
             self.editor_changed(result, window, cx);
             self.editor_focus.focus(window, cx);
         }

@@ -34,6 +34,7 @@ pub(super) struct State {
     previous: String,
     message: String,
     status: Option<&'static str>,
+    failed: bool,
     matches: Vec<std::ops::Range<ByteOffset>>,
     counted_revision: Option<Arc<()>>,
 }
@@ -60,6 +61,7 @@ impl State {
             previous: String::new(),
             message: String::new(),
             status: None,
+            failed: false,
             matches: Vec::new(),
             counted_revision: None,
         }
@@ -102,11 +104,10 @@ impl MatrixWindow {
     fn close_incremental(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.incremental.visible = false;
         self.incremental.matches.clear();
-        let result = self
-            .editor_mut()
-            .document_mut()
-            .set_indicators(6, Vec::new(), true);
-        self.editor_changed(result, window, cx);
+        for buffer in self.workspace.buffers_mut() {
+            let _ = buffer.editor.document_mut().set_indicators(6, Vec::new(), true);
+        }
+        self.editor_changed(Ok(()), window, cx);
         self.editor_focus.focus(window, cx);
         cx.notify();
     }
@@ -114,17 +115,23 @@ impl MatrixWindow {
         self.incremental.visible = true;
         let bytes = self.editor().document().byte_snapshot();
         let range = self.editor().document().selection().range();
+        let mut updated_from_selection = false;
         if !range.is_empty() {
             match bytes.slice(range.start.0..range.end.0) {
                 Ok(selected) => {
                     let selected = selected.to_vec();
                     let text = String::from_utf8_lossy(&selected);
-                    if !text.is_empty() {
+                    if !text.is_empty() && text != self.incremental.input.read(cx).text() {
                         self.incremental.input.update(cx, |field, cx| field.set_text(&text, window, cx));
+                        updated_from_selection = true;
                     }
                 }
                 Err(error) => { self.notify_editor_error(error.to_string(), cx); return; }
             }
+        }
+        if !updated_from_selection && !self.incremental.input.read(cx).text().is_empty() {
+            self.incremental.matches.clear();
+            self.run_incremental_search(None, false, window, cx);
         }
         self.incremental
             .input
@@ -213,6 +220,7 @@ impl MatrixWindow {
             let result = self.editor_mut().select(Selection { anchor: caret, head: caret });
             self.editor_changed(result, window, cx);
         }
+        self.incremental.failed = failed;
         self.incremental.input.update(cx, |field, cx| field.set_search_failure(failed, cx));
         if direction.is_none() { self.update_incremental_highlight(window, cx); }
         cx.notify();
@@ -222,7 +230,7 @@ impl MatrixWindow {
         let selection = self.editor().document().selection().range();
         let bytes = self.editor().document().byte_snapshot();
         let query = self.incremental.input.read(cx).text();
-        let ranges = if self.incremental.highlight && !query.is_empty() && !selection.is_empty() {
+        let ranges = if self.incremental.highlight && !self.incremental.failed && !query.is_empty() && !selection.is_empty() {
             let selected = match bytes.slice(selection.start.0..selection.end.0) {
                 Ok(selected) => selected.to_vec(),
                 Err(error) => { self.notify_editor_error(error.to_string(), cx); return; }
@@ -260,6 +268,11 @@ impl MatrixWindow {
             _ => {
                 self.incremental.count = value;
                 self.incremental.matches.clear();
+                if !value {
+                    self.incremental.message.clear();
+                } else if !self.incremental.input.read(cx).text().is_empty() {
+                    self.run_incremental_search(None, false, window, cx);
+                }
             }
         }
         cx.notify();

@@ -135,7 +135,10 @@ impl PanelValues {
                 if other != field { self.text[other.index()].clear(); }
             }
             let units = self.text[index].encode_utf16().take(255).take_while(|unit| *unit != 0).collect::<Vec<_>>();
-            if units.is_empty() { return; }
+            if units.is_empty() {
+                self.ascii_info = "";
+                return;
+            }
             let qualified = field == Field::Ascii || units.iter().all(|unit| char::from_u32(u32::from(*unit)).is_some_and(|ch| ch.is_ascii() && ch.is_digit(field.radix())));
             if !qualified {
                 self.text[index] = String::from_utf16_lossy(&units[..units.len() - 1]);
@@ -157,9 +160,16 @@ impl PanelValues {
 
     pub fn bytes(&self, field: Field) -> Option<Vec<u8>> {
         if field == Field::Ascii {
-            let value = self.text[1].bytes().take(255).take_while(u8::is_ascii_digit).fold(0u32, |value, byte| value.saturating_mul(10).saturating_add(u32::from(byte - b'0'))) as i32;
-            if value == -1 || value > 255 { None } else { Some(vec![value as u8]) }
-        } else { Some(self.text[field.index()].bytes().take(255).take_while(|byte| *byte != 0).collect()) }
+            let digits = self.text[1].bytes().take(255).take_while(u8::is_ascii_digit).collect::<Vec<_>>();
+            if digits.is_empty() {
+                return None;
+            }
+            let value = digits.into_iter().fold(0u32, |value, byte| value.saturating_mul(10).saturating_add(u32::from(byte - b'0')));
+            if value > 255 { None } else { Some(vec![value as u8]) }
+        } else {
+            let bytes: Vec<u8> = self.text[field.index()].bytes().take(255).take_while(|byte| *byte != 0).collect();
+            (!bytes.is_empty()).then_some(bytes)
+        }
     }
 }
 
@@ -213,13 +223,10 @@ pub fn hex_to_ascii(input: &[u8]) -> Result<Vec<u8>, ConverterError> {
     if input.len() < 2 {
         return Err(ConverterError::InvalidHex);
     }
-    let spaced = input.len() >= 5 && input[2] == b' ';
+    let spaced = input.get(2) == Some(&b' ');
     let mut state = HexState::Start;
     let mut output = Vec::new();
     for &byte in input {
-        if byte == 0 {
-            break;
-        }
         match byte {
             b' ' if spaced && matches!(state, HexState::Byte) => state = HexState::Start,
             b'\r' | b'\n' if !matches!(state, HexState::Half(_)) => state = HexState::Start,

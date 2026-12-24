@@ -1,5 +1,5 @@
 use super::{ConfigStore, UnicodeFormat, Utf8Format, Value, invalid};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -15,19 +15,21 @@ pub(super) fn path(store: &ConfigStore, document: &Value) -> io::Result<PathBuf>
         .and_then(|name| name.to_str())
         .ok_or_else(|| invalid("invalid backup filename"))?;
     let timestamp = filename.rsplit_once('@').map(|(_, timestamp)| timestamp);
-    if path.parent() != Some(directory.as_path())
-        || !timestamp.is_some_and(|timestamp| {
-            timestamp.len() == 17
-                && timestamp
-                    .bytes()
-                    .enumerate()
-                    .all(|(index, byte)| match index {
-                        4 | 7 => byte == b'-',
-                        10 => byte == b'_',
-                        _ => byte.is_ascii_digit(),
-                    })
-        })
-    {
+    let valid_timestamp = timestamp.is_some_and(|timestamp| {
+        let (base, suffix) = match timestamp.split_once('.') {
+            Some((base, suffix)) => (base, Some(suffix)),
+            None => (timestamp, None),
+        };
+        let base_ok = base.len() == 17
+            && base.bytes().enumerate().all(|(index, byte)| match index {
+                4 | 7 => byte == b'-',
+                10 => byte == b'_',
+                _ => byte.is_ascii_digit(),
+            });
+        let suffix_ok = suffix.is_none_or(|suffix| !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit()));
+        base_ok && suffix_ok
+    });
+    if path.parent() != Some(directory.as_path()) || !valid_timestamp {
         return Err(invalid("backupFilePath is outside the backup directory"));
     }
     validate_file(&path)?;
@@ -46,10 +48,18 @@ pub(super) fn new_path(store: &ConfigStore, document: &Value) -> io::Result<Path
     if name.is_empty() || Path::new(name).file_name() != Some(std::ffi::OsStr::new(name)) {
         return Err(invalid("invalid backup filename"));
     }
-    Ok(directory.join(format!(
-        "{name}@{}",
-        chrono::Local::now().format("%Y-%m-%d_%H%M%S")
-    )))
+    let timestamp = chrono::Local::now().format("%Y-%m-%d_%H%M%S").to_string();
+    let mut candidate = directory.join(format!("{name}@{timestamp}"));
+    let mut sequence = 1u64;
+    while match fs::symlink_metadata(&candidate) {
+        Ok(_) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error),
+    } {
+        candidate = directory.join(format!("{name}@{timestamp}.{sequence}"));
+        sequence += 1;
+    }
+    Ok(candidate)
 }
 
 fn validate_file(path: &Path) -> io::Result<Option<fs::Metadata>> {
@@ -76,7 +86,7 @@ pub(super) fn write(
     path: &Path,
     bytes: &[u8],
     format: UnicodeFormat,
-    untitled: bool,
+    _untitled: bool,
 ) -> io::Result<()> {
     if let Some(metadata) = validate_file(path)?
         && metadata.permissions().readonly()
@@ -91,46 +101,44 @@ pub(super) fn write(
         permissions.set_readonly(false);
         fs::set_permissions(path, permissions)?;
     }
-    let target = if untitled {
-        let mut name = path.as_os_str().to_os_string();
-        name.push(".tmp");
-        PathBuf::from(name)
-    } else {
-        path.to_owned()
-    };
-    validate_file(&target)?;
-    let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    let parent = path
+        .parent()
+        .ok_or_else(|| invalid("backup directory is missing"))?;
+    let mut temporary = tempfile::Builder::new()
+        .prefix(".notepad-matrix-backup-")
+        .tempfile_in(parent)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        use std::os::unix::fs::PermissionsExt;
+        temporary
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
     }
-    let mut file = io::BufWriter::new(options.open(&target)?);
-    match format {
-        UnicodeFormat::Utf8(Utf8Format::Plain) => file.write_all(bytes)?,
-        UnicodeFormat::Utf8(Utf8Format::Bom) => {
-            file.write_all(b"\xef\xbb\xbf")?;
-            file.write_all(bytes)?;
+    {
+        let mut file = io::BufWriter::new(temporary.as_file_mut());
+        match format {
+            UnicodeFormat::Utf8(Utf8Format::Plain) => file.write_all(bytes)?,
+            UnicodeFormat::Utf8(Utf8Format::Bom) => {
+                file.write_all(b"\xef\xbb\xbf")?;
+                file.write_all(bytes)?;
+            }
+            UnicodeFormat::Utf16LeBom | UnicodeFormat::Utf16BeBom => {
+                file.write_all(if format == UnicodeFormat::Utf16LeBom {
+                    b"\xff\xfe"
+                } else {
+                    b"\xfe\xff"
+                })?;
+                crate::unicode_writer::write_utf16(
+                    bytes.iter().copied(),
+                    format == UnicodeFormat::Utf16BeBom,
+                    &mut file,
+                )?;
+            }
         }
-        UnicodeFormat::Utf16LeBom | UnicodeFormat::Utf16BeBom => {
-            file.write_all(if format == UnicodeFormat::Utf16LeBom {
-                b"\xff\xfe"
-            } else {
-                b"\xfe\xff"
-            })?;
-            crate::unicode_writer::write_utf16(
-                bytes.iter().copied(),
-                format == UnicodeFormat::Utf16BeBom,
-                &mut file,
-            )?;
-        }
+        file.flush()?;
     }
-    file.flush()?;
-    drop(file);
-    if untitled {
-        fs::rename(target, path)?;
-    }
+    temporary.as_file().sync_all()?;
+    temporary.persist(path).map_err(|error| error.error)?;
     Ok(())
 }
 

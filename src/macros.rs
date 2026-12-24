@@ -183,6 +183,7 @@ pub enum MacroStep {
     Paste,
     Bookmark(crate::menu::BookmarkCommand),
     GoToLine(usize),
+    GoToOffset(usize),
     Scintilla {
         message: u32,
         wparam: u64,
@@ -499,6 +500,7 @@ impl MacroStep {
                 BookmarkCommand::Previous => "previous", BookmarkCommand::ClearAll => "clear_all",
             }}),
             Self::GoToLine(line) => json!({"type":"goto_line", "line":line}),
+            Self::GoToOffset(offset) => json!({"type":"goto_offset", "offset":offset}),
             Self::Scintilla { message, wparam, lparam } => {
                 json!({"type":"scintilla", "message":message, "wparam":wparam, "lparam":lparam})
             }
@@ -627,6 +629,13 @@ impl MacroStep {
                     .and_then(Value::as_u64)
                     .and_then(|line| usize::try_from(line).ok())
                     .ok_or_else(|| invalid("Invalid macro line"))?,
+            ),
+            Some("goto_offset") => Self::GoToOffset(
+                value
+                    .get("offset")
+                    .and_then(Value::as_u64)
+                    .and_then(|offset| usize::try_from(offset).ok())
+                    .ok_or_else(|| invalid("Invalid macro offset"))?,
             ),
             _ => {
                 return Err(invalid(

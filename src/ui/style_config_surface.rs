@@ -174,6 +174,7 @@ pub(super) struct State {
     style_scroll_drag: Option<f32>,
     dirty: bool,
     theme_dirty: bool,
+    dirty_themes: std::collections::BTreeSet<usize>,
     restore_invalid: bool,
     choice: Option<Choice>,
     choice_cursor: usize,
@@ -185,7 +186,7 @@ pub(super) struct State {
     transparent: bool,
     transparency: u8,
     transparency_dragging: bool,
-    color_target: Option<(Option<String>, usize, bool)>,
+    color_target: Option<(usize, Option<String>, usize, bool)>,
     color_task: Option<gpui::Task<()>>,
     prompt_task: Option<gpui::Task<()>>,
     prompting: bool,
@@ -202,7 +203,7 @@ impl State {
             visible: false, config: StyleConfig::new(), focus: cx.focus_handle(), selected_text_foreground_single_color: false, preferences_target: None,
             root: None, loaded: false, snapshot: None, lexer: None, style: 0,
             style_scroll: gpui::ScrollHandle::new(), style_scroll_drag: None,
-            dirty: false, theme_dirty: false, restore_invalid: false,
+            dirty: false, theme_dirty: false, dirty_themes: std::collections::BTreeSet::new(), restore_invalid: false,
             choice: None, choice_cursor: 0, choice_scroll: gpui::ScrollHandle::new(), fonts, fields: BTreeMap::new(), keywords: None, keyword_task: None,
             transparent: false, transparency: 150, transparency_dragging: false,
             color_target: None, color_task: None, prompt_task: None, prompting: false, error: None,
@@ -394,6 +395,7 @@ impl MatrixWindow {
         self.style_config.fields.clear();
         self.style_config.dirty = false;
         self.style_config.theme_dirty = false;
+        self.style_config.dirty_themes.clear();
         self.style_config.transparency_dragging = false;
         self.style_config.style_scroll_drag = None;
         self.invalidate_style_layout(window, cx);
@@ -403,14 +405,21 @@ impl MatrixWindow {
     fn save_style_configurator(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_style_keywords(window, cx);
         self.finish_style_color(window, cx);
-        let result = self.settings_store.as_ref().ok_or_else(|| io::Error::other("配置目录不可用")).and_then(|store| self.style_config.config.save(store, self.dark));
+        let dirty: Vec<usize> = self.style_config.dirty_themes.iter().copied().collect();
+        let result = self
+            .settings_store
+            .as_ref()
+            .ok_or_else(|| io::Error::other("配置目录不可用"))
+            .and_then(|store| self.style_config.config.save_with_dirty(store, self.dark, &dirty));
         if let Err(error) = result { self.style_config.error = Some(error.to_string()); cx.notify(); return; }
+        self.invalidate_style_layout(window, cx);
         self.style_config.keywords = None;
         self.style_config.keyword_task = None;
         self.style_config.snapshot = None;
         self.style_config.visible = false;
         self.style_config.dirty = false;
         self.style_config.theme_dirty = false;
+        self.style_config.dirty_themes.clear();
         self.style_config.choice = None;
         self.style_config.fields.clear();
         self.dismiss_floating(floating_windows::DialogKind::StyleConfigurator, window, cx);
@@ -420,6 +429,7 @@ impl MatrixWindow {
     fn style_config_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.style_config.dirty = true;
         self.style_config.theme_dirty = true;
+        self.style_config.dirty_themes.insert(self.style_config.config.selected_index(self.dark));
         self.style_config.error = None;
         self.style_config.config.revision = self.style_config.config.revision.wrapping_add(1);
         self.invalidate_style_layout(window, cx);
@@ -458,7 +468,8 @@ impl MatrixWindow {
         self.finish_style_color(window, cx);
         if index == self.style_config.config.selected_index(self.dark) { return; }
         if self.style_config.theme_dirty {
-            let title = self.style_config.config.themes.get(self.style_config.config.selected_index(self.dark)).and_then(|entry| Path::new(&entry.filename).file_stem()).and_then(|name| name.to_str()).unwrap_or("切换主题").to_owned();
+            let previous_index = self.style_config.config.selected_index(self.dark);
+            let title = self.style_config.config.themes.get(previous_index).and_then(|entry| Path::new(&entry.filename).file_stem()).and_then(|name| name.to_str()).unwrap_or("切换主题").to_owned();
             let filename = self.native_locale();
             let message = crate::localization::dialog_message(&filename, "SwitchUnsavedThemeWarning").unwrap_or("Unsaved changes are about to be discarded!\nDo you want to save your changes before switching themes?");
             let yes = crate::localization::dialog_control(&filename, "DoSaveOrNot", 6).unwrap_or("Yes");
@@ -473,8 +484,22 @@ impl MatrixWindow {
                             if answer == 0 {
                                 let result = view.settings_store.as_ref().ok_or_else(|| io::Error::other("Configuration directory is unavailable")).and_then(|store| view.style_config.config.save_theme(store, view.dark));
                                 if let Err(error) = result { view.style_config.error = Some(error.to_string()); cx.notify(); return; }
+                                if let Some(snapshot) = &mut view.style_config.snapshot {
+                                    snapshot.global_override = view.style_config.config.global_override.clone();
+                                    snapshot.baseline_global_override = view.style_config.config.baseline_global_override.clone();
+                                    if let Some(saved) = view.style_config.config.themes.get(previous_index).cloned()
+                                        && let Some(slot) = snapshot.themes.get_mut(previous_index)
+                                    {
+                                        *slot = saved;
+                                    }
+                                }
+                                view.style_config.dirty_themes.remove(&previous_index);
+                                view.apply_style_theme(index, window, cx);
+                            } else if view.apply_style_theme(index, window, cx) {
+                                view.style_config.config.discard_theme_at(previous_index);
+                                view.style_config.config.discard_global_override();
+                                view.style_config.dirty_themes.remove(&previous_index);
                             }
-                            view.apply_style_theme(index, window, cx);
                         }) {
                             eprintln!("Style theme switch prompt lost window: {error}");
                         }
@@ -493,12 +518,12 @@ impl MatrixWindow {
         } else { self.apply_style_theme(index, window, cx); }
     }
 
-    fn apply_style_theme(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn apply_style_theme(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.finish_style_color(window, cx);
         if let Err(error) = self.style_config.config.select(index, self.settings_store.as_ref()) {
             self.style_config.error = Some(format!("无法加载样式主题：{error}"));
             cx.notify();
-            return;
+            return false;
         }
         self.style_config.keywords = None;
         self.style_config.keyword_task = None;
@@ -508,8 +533,12 @@ impl MatrixWindow {
         self.style_config.choice = None;
         self.style_config.fields.clear();
         self.style_config.restore_invalid = true;
-        self.style_config_changed(window, cx);
+        self.style_config.dirty = true;
         self.style_config.theme_dirty = false;
+        self.style_config.error = None;
+        self.style_config.config.revision = self.style_config.config.revision.wrapping_add(1);
+        self.invalidate_style_layout(window, cx);
+        true
     }
 
     pub(super) fn import_style_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -641,7 +670,8 @@ impl MatrixWindow {
     }
 
     fn style_field(&mut self, name: &'static str, text: String, read_only: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let key = format!("{:?}:{}:{}", self.style_config.lexer, self.style_config.style, name);
+        let theme_index = self.style_config.config.selected_index(self.dark);
+        let key = format!("{}:{:?}:{}:{}", theme_index, self.style_config.lexer, self.style_config.style, name);
         if !self.style_config.fields.contains_key(&key) {
             let field = cx.new(|cx| {
                 let label = match name { "default-ext" => "默认扩展名", "user-ext" => "自定义扩展名", _ => name };
@@ -653,7 +683,7 @@ impl MatrixWindow {
             let lexer = self.style_config.lexer.clone();
             let style = self.style_config.style;
             let changed = cx.observe_in(&field, window, move |view, field, window, cx| {
-                if read_only || view.style_config.lexer != lexer || view.style_config.style != style || field.read(cx).has_composition() || !view.style_config.visible { return; }
+                if read_only || view.style_config.config.selected_index(view.dark) != theme_index || view.style_config.lexer != lexer || view.style_config.style != style || field.read(cx).has_composition() || !view.style_config.visible { return; }
                 let text = field.read(cx).text();
                 if name == "user-ext" {
                     let Some(lexer) = lexer.as_ref() else { return; };
@@ -685,15 +715,15 @@ impl MatrixWindow {
     }
 
     fn sync_style_color(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((lexer, style_index, background)) = self.style_config.color_target.clone() else { return; };
-        if !self.style_config.visible || self.style_config.lexer != lexer || self.style_config.style != style_index { return; }
+        let Some((theme_index, lexer, style_index, background)) = self.style_config.color_target.clone() else { return; };
+        if !self.style_config.visible || self.style_config.config.selected_index(self.dark) != theme_index || self.style_config.lexer != lexer || self.style_config.style != style_index { return; }
         let Some(value) = color_panel_rgb() else { return; };
         let key = if background { "bgColor" } else { "fgColor" };
         self.set_style_attribute(key, format!("{value:06X}"), window, cx);
     }
 
     fn sync_style_keywords(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let key = format!("{:?}:{}", self.style_config.lexer, self.style_config.style);
+        let key = format!("{}:{:?}:{}", self.style_config.config.selected_index(self.dark), self.style_config.lexer, self.style_config.style);
         let Some(value) = self.style_config.keywords.as_ref().filter(|fields| fields.key == key).and_then(|fields| fields.user.value()) else { return; };
         if self.style_config.current_style(self.dark).is_none_or(|style| style.keywords == value) { return; }
         let Some(style) = self.style_config.current_style_mut(self.dark) else { return; };
@@ -703,7 +733,7 @@ impl MatrixWindow {
 
     fn native_style_keywords(&mut self, defaults: &str, user: &str, window: &mut Window, cx: &mut Context<Self>) -> Option<(AnyElement, AnyElement)> {
         let palette = self.preferences_render_palette();
-        let key = format!("{:?}:{}", self.style_config.lexer, self.style_config.style);
+        let key = format!("{}:{:?}:{}", self.style_config.config.selected_index(self.dark), self.style_config.lexer, self.style_config.style);
         if self.style_config.keywords.as_ref().is_none_or(|fields| fields.key != key) {
             self.style_config.keyword_task = None;
             let fields = (|| -> io::Result<NativeKeywords> {
@@ -748,14 +778,17 @@ impl MatrixWindow {
             let _: () = msg_send![panel, setColor: color];
             let _: () = msg_send![panel, orderFront: std::ptr::null::<AnyObject>()];
         }
-        self.style_config.color_target = Some((self.style_config.lexer.clone(), self.style_config.style, background));
+        self.style_config.color_target = Some((self.style_config.config.selected_index(self.dark), self.style_config.lexer.clone(), self.style_config.style, background));
         let executor = cx.background_executor().clone();
         self.style_config.color_task = Some(cx.spawn_in(window, async move |view, cx| {
             loop {
                 executor.timer(std::time::Duration::from_millis(50)).await;
                 let keep = view.update_in(cx, |view, window, cx| {
-                    let Some((lexer, style_index, _)) = view.style_config.color_target.clone() else { return false; };
-                    if !view.style_config.visible || view.style_config.lexer != lexer || view.style_config.style != style_index { return false; }
+                    let Some((theme_index, lexer, style_index, _)) = view.style_config.color_target.clone() else { return false; };
+                    if !view.style_config.visible || view.style_config.config.selected_index(view.dark) != theme_index || view.style_config.lexer != lexer || view.style_config.style != style_index {
+                        view.finish_style_color(window, cx);
+                        return false;
+                    }
                     let visible: Bool = unsafe {
                         let panel: *mut AnyObject = msg_send![class!(NSColorPanel), sharedColorPanel];
                         msg_send![panel, isVisible]

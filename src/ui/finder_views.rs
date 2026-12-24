@@ -295,7 +295,7 @@ impl MatrixWindow {
             .views
             .progress
             .as_ref()
-            .is_some_and(|progress| progress.paths.len() > 1)
+            .is_some_and(|progress| !progress.paths.is_empty())
     }
 
     pub(super) fn find_in_results_search_active(&self) -> bool {
@@ -983,6 +983,23 @@ impl MatrixWindow {
         self.files_search.views.accepted = (query.clone(), options, line_numbers);
         let one_per_line = self.files_search.results_one_per_line;
         let (identities, opened) = self.capture_open_search_documents();
+        let targets: Vec<_> = if self.files_search.ignore_unsaved_changes {
+            Vec::new()
+        } else {
+            self.workspace
+                .buffers()
+                .iter()
+                .filter(|buffer| !buffer.disk_file.as_ref().is_some_and(crate::files::DiskFile::is_placeholder))
+                .map(|buffer| {
+                    (
+                        buffer.disk_file.as_ref().map(|file| file.path().to_path_buf()),
+                        buffer.name(),
+                        buffer.id(),
+                        buffer.editor.document().text_revision(),
+                    )
+                })
+                .collect()
+        };
         self.files_search.views.visible = false;
         self.file_busy = true;
         let cancel = Arc::new(AtomicBool::new(false));
@@ -996,8 +1013,10 @@ impl MatrixWindow {
         if show_progress {
             self.refresh_find_in_results_progress(progress.clone(), cx);
         }
+        let detect_encoding = self.pref_bool("DetectEncoding", true);
         let task = cx.background_executor().spawn(async move {
             let mut updates = Vec::new();
+            let mut read_errors = Vec::new();
             let result = filter.search_with_progress_and_state(
                 &query,
                 options,
@@ -1015,12 +1034,12 @@ impl MatrixWindow {
                             regex_state: source.regex_state.clone(), identity: Some(identity),
                         })
                     } else {
-                        match crate::files::DiskFile::load_byte_buffer(std::path::Path::new(path)) {
+                        match crate::files::DiskFile::load_byte_buffer_with_detect(std::path::Path::new(path), detect_encoding) {
                             Ok((_, bytes)) => Some(crate::finder::Document {
                                 name: path.to_owned(), bytes, selection: None,
                             }.into()),
                             Err(error) => {
-                                eprintln!("Find in results skipped {path}: {error}");
+                                read_errors.push(format!("{path}: {error}"));
                                 None
                             }
                         }
@@ -1028,18 +1047,32 @@ impl MatrixWindow {
                 },
                 &mut updates,
             );
-            (result, updates)
+            (result, updates, read_errors)
         });
         let document_window = self.document_window;
         cx.spawn_in(window, async move |view, cx| {
-            let (result, updates) = task.await;
+            let (result, updates, read_errors) = task.await;
             match document_window.update(cx, |_, window, cx| {
                 view.update(cx, |view, cx| {
                     view.write_search_regex_states(&identities, updates);
                     view.finish_file_search_job();
                     view.files_search.views.progress = None;
                     match result {
-                        Ok(search) => {
+                        Ok(mut search) => {
+                            for doc in &mut search.documents {
+                                let path = PathBuf::from(&doc.name);
+                                let canonical = path.canonicalize().ok();
+                                if let Some((_, _, id, revision)) = targets.iter().find(|(disk_path, name, _, _)| {
+                                    if let Some(disk_path) = disk_path {
+                                        *disk_path == path || canonical.as_ref().is_some_and(|canon| disk_path == canon)
+                                    } else {
+                                        *name == doc.name
+                                    }
+                                }) {
+                                    doc.buffer_id = Some(*id);
+                                    doc.revision = Some(revision.clone());
+                                }
+                            }
                             let wrap = if view.files_search.views.active == 0 {
                                 view.files_search.results_wrap
                             } else {
@@ -1056,6 +1089,12 @@ impl MatrixWindow {
                             pane.message = Text::resource("matrix-find-results-summary", "Search results - ($INT_REPLACE$ hits)")
                                 .replace("$INT_REPLACE$", crate::finder::commafy(hits));
                             pane.swap(&mut view.files_search);
+                            if !read_errors.is_empty() {
+                                view.notify_editor_error(
+                                    format!("Find in results could not read: {}", read_errors.join("; ")),
+                                    cx,
+                                );
+                            }
                             let previous = view.files_search.views.active;
                             let id = view.files_search.views.next;
                             view.files_search.views.next += 1;

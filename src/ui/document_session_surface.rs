@@ -191,13 +191,43 @@ impl MatrixWindow {
             self.preferences.files.persisted_recent_files = Some((paths, limit));
             return Ok(());
         }
-        let persisted_paths = paths.clone();
+        let prev_persisted: Vec<PathBuf> = self
+            .preferences
+            .files
+            .persisted_recent_files
+            .as_ref()
+            .and_then(|(value, _)| serde_json::from_value::<Vec<PathBuf>>(value.clone()).ok())
+            .unwrap_or_default();
+        let local_paths: Vec<PathBuf> = self.workspace.recently_closed().to_vec();
+        let mut merged_paths = local_paths.clone();
+        let mut merged_value = paths.clone();
         store.update_settings(|settings| {
-            settings["recent_files"] = paths;
+            let disk_paths: Vec<PathBuf> = settings
+                .get("recent_files")
+                .and_then(|value| serde_json::from_value::<Vec<PathBuf>>(value.clone()).ok())
+                .unwrap_or_default();
+            let mut merged = Vec::new();
+            for path in &local_paths {
+                let is_new_local = !prev_persisted.contains(path);
+                if (is_new_local || disk_paths.contains(path)) && !merged.contains(path) {
+                    merged.push(path.clone());
+                }
+            }
+            for disk_path in &disk_paths {
+                if !prev_persisted.contains(disk_path) && !merged.contains(disk_path) {
+                    merged.push(disk_path.clone());
+                }
+            }
+            merged.truncate(limit);
+            merged_paths = merged.clone();
+            merged_value = serde_json::to_value(&merged).map_err(io::Error::other)?;
+            settings["recent_files"] = merged_value.clone();
             settings["recent_files_limit"] = limit.into();
             Ok(())
         })?;
-        self.preferences.files.persisted_recent_files = Some((persisted_paths, limit));
+        self.workspace.set_recently_closed(merged_paths);
+        self.preferences.settings["recent_files"] = merged_value.clone();
+        self.preferences.files.persisted_recent_files = Some((merged_value, limit));
         Ok(())
     }
 
@@ -222,7 +252,9 @@ impl MatrixWindow {
         };
         self.menu_input(MenuEvent::Dismiss, window, cx);
         let extension = self.pref_string("sessionExt","");
-        let suggested = if extension.is_empty() { "session.json".into() } else { format!("session.{}",extension.trim_start_matches('.')) };
+        let trimmed_ext = extension.trim().trim_start_matches('.');
+        let valid_ext = !trimmed_ext.is_empty() && !trimmed_ext.contains('/') && !trimmed_ext.contains('\\') && !trimmed_ext.contains('\0');
+        let suggested = if valid_ext { format!("session.{trimmed_ext}") } else { "session.json".into() };
         let prompt = super::native_path_prompt::prompt_for_new_path_in(&directory,Some(&suggested),window,cx);
         let executor = cx.background_executor().clone();
         self.file_busy = true;
@@ -234,11 +266,26 @@ impl MatrixWindow {
                     match remembered {
                         Ok(Ok(())) => match result.selection {
                             Some(mut path) => {
-                                let append = !extension.is_empty() && path.extension().is_none();
-                                if append { path.set_extension(extension.trim_start_matches('.')); }
-                                executor.spawn(async move { archive.save(&path,if append { crate::files::OverwritePolicy::Refuse } else { crate::files::OverwritePolicy::Confirmed }) }).await
+                                let ext = extension.trim().trim_start_matches('.');
+                                let append = !extension.trim().is_empty() && path.extension().is_none();
+                                if append {
+                                    if ext.is_empty() || ext.contains('/') || ext.contains('\\') || ext.contains('\0') {
+                                        Err(io::Error::new(io::ErrorKind::InvalidInput, "会话扩展名包含无效字符"))
+                                    } else {
+                                        path.set_extension(ext);
+                                        executor.spawn(async move {
+                                            let bytes = archive.save_returning_bytes(&path, crate::files::OverwritePolicy::Refuse)?;
+                                            Ok::<_, io::Error>(Some((path, Some(bytes))))
+                                        }).await
+                                    }
+                                } else {
+                                    executor.spawn(async move {
+                                        let bytes = archive.save_returning_bytes(&path, crate::files::OverwritePolicy::Confirmed)?;
+                                        Ok::<_, io::Error>(Some((path, Some(bytes))))
+                                    }).await
+                                }
                             }
-                            None => Ok(()),
+                            None => Ok(None),
                         },
                         Ok(Err(error)) => Err(error),
                         Err(error) => Err(io::Error::other(error.to_string())),
@@ -248,8 +295,20 @@ impl MatrixWindow {
             };
             if let Err(error) = view.update_in(cx, |view, _, cx| {
                 view.file_busy = false;
-                if let Err(error) = result {
-                    view.notify_editor_error(format!("Could not save session: {error}"), cx);
+                match result {
+                    Ok(Some((saved_path, Some(saved_bytes)))) => {
+                        if let Some(loaded_path) = &view.preferences.files.loaded_session_path {
+                            let same = loaded_path == &saved_path
+                                || std::fs::canonicalize(loaded_path).ok() == std::fs::canonicalize(&saved_path).ok();
+                            if same {
+                                view.preferences.files.loaded_session_baseline = Some((loaded_path.clone(), saved_bytes));
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        view.notify_editor_error(format!("Could not save session: {error}"), cx);
+                    }
                 }
                 cx.notify();
             }) {
@@ -340,7 +399,17 @@ impl MatrixWindow {
                 Ok(paths) => paths,
                 Err(error) => { self.notify_editor_error(error.to_string(), cx); Self::finish_session_archive_open(completion, false); return; }
             };
-            let paths = paths.into_iter().filter(|path| crate::folder_workspace::existing_buffer(&self.workspace, path).is_none()).collect::<Vec<_>>();
+            let paths = paths
+                .into_iter()
+                .filter(|path| {
+                    !crate::folder_workspace::existing_buffer(&self.workspace, path).is_some_and(|id| {
+                        self.workspace.buffers().iter().any(|buffer| {
+                            buffer.id() == id
+                                && buffer.disk_file.as_ref().is_some_and(|file| !file.is_placeholder())
+                        })
+                    })
+                })
+                .collect::<Vec<_>>();
             self.file_busy = true;
             let executor = cx.background_executor().clone();
             cx.spawn_in(window, async move |view, cx| {
@@ -366,33 +435,120 @@ impl MatrixWindow {
                 }
                 if let Err(error) = view.update_in(cx, |view, window, cx| {
                     view.file_busy = false;
-                    let accepted = match archive.exclude_paths(&excluded) {
-                        Ok(()) => view.restore_accepted_session_archive(path, archive, window, cx) && excluded.is_empty(),
-                        Err(error) => { view.notify_editor_error(error.to_string(), cx); false },
-                    };
-                    Self::finish_session_archive_open(completion, accepted);
+                    match archive.exclude_paths(&excluded) {
+                        Ok(()) => view.start_restore_accepted_session_archive(path, archive, excluded.is_empty(), completion, window, cx),
+                        Err(error) => {
+                            view.notify_editor_error(error.to_string(), cx);
+                            Self::finish_session_archive_open(completion, false);
+                        }
+                    }
                 }) { eprintln!("session confirmed open unavailable: {error}"); }
             }).detach();
             cx.notify();
             return;
         }
-        let accepted = self.restore_accepted_session_archive(path, archive, window, cx);
-        Self::finish_session_archive_open(completion, accepted);
+        self.start_restore_accepted_session_archive(path, archive, true, completion, window, cx);
     }
 
-    fn restore_accepted_session_archive(&mut self, path: PathBuf, archive: crate::recovery::SessionFile, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !self.cancel_view_composition(window, cx) { return false; }
+    fn start_restore_accepted_session_archive(
+        &mut self,
+        path: PathBuf,
+        archive: crate::recovery::SessionFile,
+        none_excluded: bool,
+        completion: Option<std::sync::mpsc::Sender<bool>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.cancel_view_composition(window, cx) {
+            Self::finish_session_archive_open(completion, false);
+            return;
+        }
+        self.file_busy = true;
+        let already_open: std::collections::BTreeSet<PathBuf> = self
+            .workspace
+            .buffers()
+            .iter()
+            .filter_map(|buffer| {
+                buffer
+                    .disk_file
+                    .as_ref()
+                    .filter(|file| !file.is_placeholder())
+                    .map(|file| file.path().to_path_buf())
+            })
+            .collect();
+        let worker = cx.background_executor().spawn(async move {
+            let preloaded = archive.preload(&already_open)?;
+            Ok::<_, io::Error>((archive, preloaded))
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let loaded = worker.await;
+            if let Err(error) = view.update_in(cx, |view, window, cx| {
+                view.file_busy = false;
+                let accepted = match loaded {
+                    Ok((archive, preloaded)) => {
+                        view.apply_preloaded_session_archive(path, archive, preloaded, none_excluded, window, cx)
+                            && none_excluded
+                    }
+                    Err(error) => {
+                        view.notify_editor_error(format!("会话无法恢复: {error}"), cx);
+                        false
+                    }
+                };
+                Self::finish_session_archive_open(completion, accepted);
+                cx.notify();
+            }) {
+                eprintln!("session preload completion unavailable: {error}");
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn apply_preloaded_session_archive(
+        &mut self,
+        path: PathBuf,
+        archive: crate::recovery::SessionFile,
+        preloaded: std::collections::BTreeMap<String, io::Result<(crate::files::DiskFile, crate::byte_buffer::ByteBuffer)>>,
+        none_excluded: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let paths = match archive.paths() {
             Ok(paths) => paths,
             Err(error) => { self.notify_editor_error(error.to_string(), cx); return false; },
         };
-        match archive.restore_into(&mut self.workspace) {
+        let preexisting_placeholders: std::collections::BTreeSet<crate::workspace::BufferId> = self
+            .workspace
+            .buffers()
+            .iter()
+            .filter(|buffer| buffer.disk_file.as_ref().is_some_and(crate::files::DiskFile::is_placeholder))
+            .map(|buffer| buffer.id())
+            .collect();
+        match archive.restore_into_preloaded(&mut self.workspace, preloaded) {
             Ok(warnings) => {
                 for buffer in self.workspace.buffers() { self.initialize_buffer_change_history(buffer.editor.document()); }
-                if self.preferences.files.multi_instance == 1 { self.preferences.files.loaded_session_path = Some(path); }
+                if self.preferences.files.multi_instance == 1 {
+                    if none_excluded {
+                        self.preferences.files.loaded_session_path = Some(path);
+                        self.preferences.files.loaded_session_baseline = archive.baseline();
+                    } else {
+                        self.preferences.files.loaded_session_path = None;
+                        self.preferences.files.loaded_session_baseline = None;
+                    }
+                }
                 self.restore_session_ui(window,cx);
                 self.restore_session_monitoring(window,cx);
-                self.confirm_absent_session_files(true,window,cx);
+                let new_placeholders: Vec<_> = self
+                    .workspace
+                    .buffers()
+                    .iter()
+                    .filter(|buffer| {
+                        !preexisting_placeholders.contains(&buffer.id())
+                            && buffer.disk_file.as_ref().is_some_and(crate::files::DiskFile::is_placeholder)
+                    })
+                    .map(|buffer| buffer.id())
+                    .collect();
+                self.confirm_absent_session_files_for(new_placeholders, true, window, cx);
                 self.reset_active_view(window,cx);
                 self.preferences_apply_large_file_open_policy(window,cx);
                 let accepted = warnings.is_empty() && paths.iter().all(|path| {
@@ -432,6 +588,7 @@ impl MatrixWindow {
                 .id("document-mru-switcher")
                 .debug_selector(|| "document-mru-switcher".into())
                 .track_focus(&self.mru_focus)
+                .track_scroll(&self.mru_scroll)
                 .key_context("MatrixDocumentSwitcher")
                 .role(Role::ListBox)
                 .aria_label("Document switcher")
@@ -696,6 +853,15 @@ impl MatrixWindow {
         }
         match self.workspace.cycle_documents(forward, self.mru_switching) {
             Ok(_) => {
+                if let Some(entries) = self.workspace.mru_cycle_candidates() {
+                    let active = self
+                        .workspace
+                        .mru_cycle_selection()
+                        .unwrap_or((self.workspace.active_view(), self.workspace.active().id()));
+                    if let Some(selected_index) = entries.iter().position(|entry| *entry == active) {
+                        self.mru_scroll.scroll_to_item(selected_index);
+                    }
+                }
                 self.present_floating(floating_windows::DialogKind::DocumentSwitcher, window, cx);
                 cx.notify();
             }
@@ -734,12 +900,8 @@ impl MatrixWindow {
         if self.document_navigation_blocked() || !self.cancel_view_composition(window, cx) {
             return;
         }
-        match self.workspace.reopen_last_closed() {
-            Ok(Some(_)) => self.reset_active_view(window, cx),
-            Ok(None) => {}
-            Err(error) => {
-                self.notify_editor_error(format!("Could not restore closed file: {error}"), cx)
-            }
+        if let Some(path) = self.workspace.recently_closed().first().cloned() {
+            self.start_open_document_paths(vec![path], window, cx);
         }
     }
 
@@ -782,7 +944,8 @@ impl MatrixWindow {
         if self.document_navigation_blocked() {
             return;
         }
-        self.workspace.sort_tabs(sort, descending);
+        let udl = self.udl.registry.clone();
+        self.workspace.sort_tabs_with_udl(sort, descending, |id| udl.definition(id).map(|def| def.name.clone()));
         self.scroll_active_tab_into_view();
         self.synchronize_recovery(cx);
         cx.notify();

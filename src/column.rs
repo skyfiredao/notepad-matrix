@@ -229,30 +229,16 @@ impl Document {
                 while end < bytes.len() && !bytes.is_line_end(end) { end += 1; }
                 let end_column = bytes.column(end, tab_width).map_err(|error| EditError::Storage(error.to_string()))?;
                 let raw = bytes.slice(start..end).map_err(|error| EditError::Storage(error.to_string()))?.to_vec();
-                let raw = &raw[..raw.iter().position(|&byte| byte == 0).unwrap_or(raw.len())];
                 let position = bytes.find_column(row, column, tab_width).map_err(|error| EditError::Storage(error.to_string()))?;
                 let offset = position - start;
-                let replacement = if numeric {
-                    let mut units: Vec<_> = String::from_utf8_lossy(raw).encode_utf16().collect();
-                    if end_column < column {
-                        units.extend(std::iter::repeat_n(u16::from(b' '), column - end_column));
-                        units.extend(value.encode_utf16());
-                    } else {
-                        let at = offset.min(units.len());
-                        units.splice(at..at, value.encode_utf16());
-                    }
-                    String::from_utf16_lossy(&units).into_bytes()
+                let mut replacement = raw;
+                if end_column < column {
+                    replacement.extend(std::iter::repeat_n(b' ', column - end_column));
+                    replacement.extend_from_slice(value.as_bytes());
                 } else {
-                    let mut text = raw.to_vec();
-                    if end_column < column {
-                        text.extend(std::iter::repeat_n(b' ', column - end_column));
-                        text.extend_from_slice(value.as_bytes());
-                    } else {
-                        let at = offset.min(text.len());
-                        text.splice(at..at, value.bytes());
-                    }
-                    text
-                };
+                    let at = offset.min(replacement.len());
+                    replacement.splice(at..at, value.bytes());
+                }
                 selections.map_edit(start, end - start, 0);
                 selections.map_edit(start, 0, replacement.len());
                 edits.change_bytes(&mut bytes, start..end, &replacement)?;
@@ -374,6 +360,40 @@ impl Document {
     }
 }
 
+pub(super) fn insert_rectangle_bytes(
+    candidate: &mut ByteBuffer,
+    edits: &mut super::LineEdits,
+    position: ByteOffset,
+    virtual_space: usize,
+    lines: &[Vec<u8>],
+    tab_width: usize,
+    eol: &str,
+) -> Result<(), EditError> {
+    if !matches!(eol, "\r" | "\n" | "\r\n") {
+        return Err(EditError::InvalidRange);
+    }
+    let first = candidate.line_index(position.0).map_err(|error| EditError::Storage(error.to_string()))?;
+    let column = candidate.column(position.0, tab_width).map_err(|error| EditError::Storage(error.to_string()))? + virtual_space;
+    if lines.is_empty() {
+        return Ok(());
+    }
+    for (offset, line) in lines.iter().enumerate() {
+        let row = first + offset;
+        while row >= candidate.line_count() {
+            let end = candidate.len();
+            edits.change_bytes(candidate, end..end, eol.as_bytes())?;
+        }
+        let at = candidate.find_column(row, column, tab_width).map_err(|error| EditError::Storage(error.to_string()))?;
+        let current = candidate.column(at, tab_width).map_err(|error| EditError::Storage(error.to_string()))?;
+        let pad = column.saturating_sub(current);
+        let mut value = Vec::with_capacity(pad + line.len());
+        value.resize(pad, b' ');
+        value.extend_from_slice(line);
+        edits.change_bytes(candidate, at..at, &value)?;
+    }
+    Ok(())
+}
+
 pub(super) fn insert_rectangle(
     candidate: &mut ByteBuffer,
     edits: &mut super::LineEdits,
@@ -388,14 +408,12 @@ pub(super) fn insert_rectangle(
     }
     let first = candidate.line_index(position.0).map_err(|error| EditError::Storage(error.to_string()))?;
     let column = candidate.column(position.0, tab_width).map_err(|error| EditError::Storage(error.to_string()))? + virtual_space;
-    let normalized = text
-        .trim_end_matches(['\r', '\n'])
-        .replace("\r\n", "\n")
-        .replace('\r', "\n");
-    if normalized.is_empty() {
+    if text.is_empty() {
         return Ok(());
     }
-    for (offset, line) in normalized.split('\n').enumerate() {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let body = normalized.strip_suffix('\n').unwrap_or(&normalized);
+    for (offset, line) in body.split('\n').enumerate() {
         let row = first + offset;
         while row >= candidate.line_count() {
             let end = candidate.len();

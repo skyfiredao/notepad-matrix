@@ -10,7 +10,7 @@ pub struct FunctionListModel {
     default_sort: bool,
     outcome: ParseOutcome,
     error: Option<String>,
-    collapsed: BTreeSet<usize>,
+    collapsed: BTreeSet<String>,
 }
 
 impl Default for FunctionListModel {
@@ -30,6 +30,7 @@ impl Default for FunctionListModel {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FunctionRow {
     pub name: String,
+    pub collapse_key: String,
     pub depth: usize,
     pub jump_byte: usize,
     pub kind: SymbolKind,
@@ -82,6 +83,27 @@ impl FunctionListModel {
         self.outcome.clone()
     }
 
+    pub fn collapsed(&self) -> &BTreeSet<String> {
+        &self.collapsed
+    }
+
+    pub fn set_view_state(&mut self, filter: String, sorted: bool, collapsed: BTreeSet<String>) {
+        self.filter = filter;
+        self.sorted = sorted;
+        self.collapsed = collapsed;
+    }
+
+    pub fn apply_result_keeping_state(&mut self, result: Result<ParseOutcome, String>) {
+        self.error = None;
+        self.outcome = match result {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.error = Some(error);
+                ParseOutcome::NoParser
+            }
+        };
+    }
+
     pub fn apply_result(&mut self, result: Result<ParseOutcome, String>) {
         self.error = None;
         self.outcome = match result {
@@ -100,9 +122,9 @@ impl FunctionListModel {
         self.error.as_deref()
     }
 
-    pub fn toggle_expanded(&mut self, jump_byte: usize) {
-        if !self.collapsed.remove(&jump_byte) {
-            self.collapsed.insert(jump_byte);
+    pub fn toggle_expanded(&mut self, key: &str) {
+        if !self.collapsed.remove(key) {
+            self.collapsed.insert(key.to_owned());
         }
     }
 
@@ -113,23 +135,40 @@ impl FunctionListModel {
             depth: usize,
             filter: &str,
             inherited: bool,
+            parent_path: &str,
             rows: &mut Vec<FunctionRow>,
         ) {
             fn matches(symbol: &FunctionSymbol, filter: &str) -> bool {
                 symbol.name.to_lowercase().contains(filter)
                     || symbol.children.iter().any(|child| matches(child, filter))
             }
-            let mut symbols = symbols.iter().collect::<Vec<_>>();
+            let mut sibling_counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+            let mut keyed: Vec<(&FunctionSymbol, String)> = symbols
+                .iter()
+                .map(|symbol| {
+                    let entry = sibling_counts.entry(symbol.name.as_str()).or_insert(0);
+                    let ordinal = *entry;
+                    *entry += 1;
+                    let key = if parent_path.is_empty() {
+                        format!("{}#{}", symbol.name, ordinal)
+                    } else {
+                        format!("{}/{}#{}", parent_path, symbol.name, ordinal)
+                    };
+                    (symbol, key)
+                })
+                .collect();
             if model.sorted {
-                symbols.sort_by_key(|symbol| symbol.name.to_lowercase());
+                keyed.sort_by_key(|(symbol, _)| symbol.name.to_lowercase());
             }
-            for symbol in symbols {
+            for (symbol, collapse_key) in keyed {
                 if !inherited && !matches(symbol, filter) {
                     continue;
                 }
-                let expanded = !model.collapsed.contains(&symbol.jump_byte) || !filter.is_empty();
+                let expanded = !model.collapsed.contains(&collapse_key) || !filter.is_empty();
+                let child_path = collapse_key.clone();
                 rows.push(FunctionRow {
                     name: symbol.name.clone(),
+                    collapse_key,
                     depth,
                     jump_byte: symbol.jump_byte,
                     kind: symbol.kind,
@@ -143,6 +182,7 @@ impl FunctionListModel {
                         depth + 1,
                         filter,
                         inherited || symbol.name.to_lowercase().contains(filter),
+                        &child_path,
                         rows,
                     );
                 }
@@ -156,6 +196,7 @@ impl FunctionListModel {
                 0,
                 &self.filter.to_lowercase(),
                 false,
+                "",
                 &mut rows,
             );
         }

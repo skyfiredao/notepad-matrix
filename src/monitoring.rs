@@ -50,11 +50,12 @@ pub struct PollRequest {
     generation: u64,
     revision: DisplayRevision,
     codepage: Option<crate::files::ByteFormatCodePage>,
+    unicode_format: Option<crate::files::UnicodeFormat>,
 }
 
 pub struct PollResult {
     request: PollRequest,
-    result: io::Result<(FileObservation, Option<(DiskFile, String)>)>,
+    result: io::Result<(FileObservation, Option<(DiskFile, crate::byte_buffer::ByteBuffer)>)>,
 }
 
 impl PollRequest {
@@ -69,16 +70,10 @@ impl PollRequest {
 
     pub fn poll_with_observation(self, observed: io::Result<FileObservation>) -> PollResult {
         let result = observed.and_then(|observation| {
-            if observation.identity != self.observation.identity {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "monitored file was replaced",
-                ));
-            }
             if observation == self.observation {
                 return Ok((observation, None));
             }
-            let loaded = DiskFile::load_with_code_page(&self.path,self.codepage)?;
+            let loaded = DiskFile::load_selected_encoding_with_format(&self.path, self.unicode_format, self.codepage)?;
             if FileObservation::read(&self.path)? != observation {
                 return Err(io::Error::other("monitored file changed while loading"));
             }
@@ -141,7 +136,16 @@ impl Monitoring {
             .disk_file
             .as_ref()
             .ok_or_else(|| io::Error::other("The file should exist to be monitored."))?;
-        let observation = FileObservation::read(file.path())?;
+        let observation = if let Some(modified) = file.original_modified() {
+            let _ = FileObservation::read(file.path())?;
+            FileObservation {
+                length: file.loaded_len() as u64,
+                modified,
+                identity: file.identity(),
+            }
+        } else {
+            FileObservation::read(file.path())?
+        };
         if buffer.is_modified() {
             return Err(io::Error::other(
                 "The document is dirty. Please save the modification before monitoring it.",
@@ -170,11 +174,12 @@ impl Monitoring {
             && let Some(buffer) = workspace.buffers_mut().find(|buffer| buffer.id() == id)
         {
             buffer.set_monitoring(false);
-            let system_read_only = buffer
+            let read_only = buffer
                 .disk_file
                 .as_ref()
-                .is_some_and(|file| file.is_read_only());
-            buffer.editor.set_read_only(system_read_only);
+                .is_some_and(|file| file.is_read_only())
+                || buffer.is_user_read_only();
+            buffer.editor.set_read_only(read_only);
         }
     }
 
@@ -183,20 +188,21 @@ impl Monitoring {
     }
 
     pub fn requests(&mut self, workspace: &mut Workspace) -> Vec<PollRequest> {
-        let invalid: Vec<_> = self
-            .entries
-            .iter()
-            .filter_map(|(&id, entry)| {
-                let matches = workspace.buffers().iter().any(|buffer| {
-                    buffer.id() == id
-                        && buffer
-                            .disk_file
-                            .as_ref()
-                            .is_some_and(|file| file.path() == entry.path)
-                });
-                (!matches).then_some(id)
-            })
-            .collect();
+        let mut invalid = Vec::new();
+        for (&id, entry) in &mut self.entries {
+            let Some(file) = workspace
+                .buffers()
+                .iter()
+                .find(|buffer| buffer.id() == id)
+                .and_then(|buffer| buffer.disk_file.as_ref())
+            else {
+                invalid.push(id);
+                continue;
+            };
+            if file.path() != entry.path {
+                entry.path = file.path().to_owned();
+            }
+        }
         for id in invalid {
             self.stop(workspace, id);
         }
@@ -215,13 +221,25 @@ impl Monitoring {
                 if buffer.is_modified() || buffer.editor.has_composition() {
                     return None;
                 }
+                let codepage = buffer
+                    .disk_file
+                    .as_ref()
+                    .and_then(DiskFile::byte_code_page)
+                    .or_else(|| buffer.byte_code_page());
+                let unicode_format = codepage.is_none().then(|| {
+                    buffer
+                        .disk_file
+                        .as_ref()
+                        .and_then(DiskFile::explicit_unicode_format)
+                }).flatten();
                 Some(PollRequest {
                     id,
                     path: entry.path.clone(),
                     observation: entry.observation.clone(),
                     generation: entry.generation,
                     revision: buffer.editor.display_revision(),
-                    codepage: buffer.byte_code_page(),
+                    codepage,
+                    unicode_format,
                 })
             })
             .take(16)
@@ -268,21 +286,31 @@ impl Monitoring {
             }
             Err(error) => return Err(error),
         };
-        let Some((file, text)) = loaded else {
+        let Some((file, bytes)) = loaded else {
             return Ok(MonitorUpdate::Unchanged);
         };
-        let follow_tail = workspace.active().id() == id;
+        let primary_active = workspace.active_id_in_view(crate::workspace::ViewId::Primary) == Some(id);
+        let secondary_active = workspace.active_id_in_view(crate::workspace::ViewId::Secondary) == Some(id);
+        let follow_tail = primary_active || secondary_active;
         workspace
-            .reload_buffer(id, file, &text, CloseDisposition::IfUnmodified)
+            .reload_buffer_bytes(id, file, bytes, CloseDisposition::IfUnmodified)
             .map_err(|error| io::Error::other(error.to_string()))?;
         if let Some(buffer) = workspace.buffers_mut().find(|buffer| buffer.id() == id) {
             buffer.editor.set_read_only(true);
-            if follow_tail {
-                buffer
-                    .editor
-                    .move_to_document_edge(true, false)
-                    .map_err(|error| io::Error::other(error.to_string()))?;
-            }
+        }
+        if primary_active
+            && let Some(editor) = workspace.editor_in_view_mut(crate::workspace::ViewId::Primary, id)
+        {
+            editor
+                .move_to_document_edge(true, false)
+                .map_err(|error| io::Error::other(error.to_string()))?;
+        }
+        if secondary_active
+            && let Some(editor) = workspace.editor_in_view_mut(crate::workspace::ViewId::Secondary, id)
+        {
+            editor
+                .move_to_document_edge(true, false)
+                .map_err(|error| io::Error::other(error.to_string()))?;
         }
         if let Some(entry) = self.entries.get_mut(&id) {
             entry.observation = observation;
@@ -316,6 +344,7 @@ impl AutoDetectionOptions {
 pub struct AutoDetection {
     options: AutoDetectionOptions,
     observations: BTreeMap<BufferId,(PathBuf,Option<FileObservation>,bool,Option<SystemTime>)>,
+    failed_reloads: std::collections::BTreeSet<BufferId>,
     generation: u64,
 }
 
@@ -324,13 +353,14 @@ pub struct AutoDetectionRequest {
     path: PathBuf,
     previous: Option<FileObservation>,
     read_only: bool,
+    check_readable: bool,
     generation: u64,
     revision: DisplayRevision,
 }
 
 pub struct AutoDetectionResult {
     request: AutoDetectionRequest,
-    observed: io::Result<(Option<FileObservation>,bool)>,
+    observed: io::Result<(Option<FileObservation>,bool,bool)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -343,8 +373,11 @@ pub enum AutoChange {
 impl AutoDetectionRequest {
     pub fn poll(self) -> AutoDetectionResult {
         let observed = match std::fs::metadata(&self.path) {
-            Ok(metadata) => FileObservation::read(&self.path).map(|observation| (Some(observation),metadata.permissions().readonly())),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok((None,true)),
+            Ok(metadata) => FileObservation::read(&self.path).map(|observation| {
+                let readable = !self.check_readable || std::fs::File::open(&self.path).is_ok();
+                (Some(observation),metadata.permissions().readonly(),readable)
+            }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok((None,true,false)),
             Err(error) => Err(error),
         };
         AutoDetectionResult { request:self,observed }
@@ -361,8 +394,18 @@ impl AutoDetection {
 
     pub fn options(&self) -> AutoDetectionOptions { self.options }
 
+    pub fn forget(&mut self, id: BufferId) {
+        self.observations.remove(&id);
+        self.failed_reloads.remove(&id);
+    }
+
+    pub fn mark_reload_failed(&mut self, id: BufferId) {
+        self.failed_reloads.insert(id);
+    }
+
     pub fn requests(&mut self,workspace: &Workspace) -> Vec<AutoDetectionRequest> {
         self.observations.retain(|id,_| workspace.buffers().iter().any(|buffer| buffer.id() == *id));
+        self.failed_reloads.retain(|id| workspace.buffers().iter().any(|buffer| buffer.id() == *id));
         if self.options.mode == 0 { return Vec::new(); }
         let mut requests = Vec::new();
         for buffer in workspace.buffers() {
@@ -371,8 +414,11 @@ impl AutoDetection {
             let Some(file) = &buffer.disk_file else { continue; };
             let baseline = file.original_modified().map(|modified| FileObservation { length:file.loaded_len() as u64,modified,identity:file.identity() });
             let entry = self.observations.entry(buffer.id()).or_insert_with(|| (file.path().to_owned(),baseline.clone(),file.is_read_only(),file.original_modified()));
-            if entry.0 != file.path() || entry.3 != file.original_modified() { *entry = (file.path().to_owned(),baseline,file.is_read_only(),file.original_modified()); }
-            requests.push(AutoDetectionRequest { id:buffer.id(),path:file.path().to_owned(),previous:entry.1.clone(),read_only:entry.2,generation:self.generation,revision:buffer.editor.display_revision() });
+            if entry.0 != file.path() || entry.3 != file.original_modified() {
+                *entry = (file.path().to_owned(),baseline,file.is_read_only(),file.original_modified());
+                self.failed_reloads.remove(&buffer.id());
+            }
+            requests.push(AutoDetectionRequest { id:buffer.id(),path:file.path().to_owned(),previous:entry.1.clone(),read_only:entry.2,check_readable:self.failed_reloads.contains(&buffer.id()),generation:self.generation,revision:buffer.editor.display_revision() });
         }
         requests
     }
@@ -383,18 +429,23 @@ impl AutoDetection {
         let Some(buffer) = workspace.buffers_mut().find(|buffer| buffer.id() == request.id) else { return Ok(None); };
         if buffer.editor.display_revision() != request.revision
             || !buffer.disk_file.as_ref().is_some_and(|file| file.path() == request.path) { return Ok(None); }
-        let (observation,read_only) = result.observed?;
+        let (observation,read_only,readable) = result.observed?;
         let Some(entry) = self.observations.get_mut(&request.id) else { return Ok(None); };
         if entry.1 != request.previous { return Ok(None); }
         entry.1 = observation.clone();
-        entry.2 = read_only;
         if observation != request.previous {
+            self.failed_reloads.remove(&request.id);
             if observation.is_none()
                 && !buffer.disk_file.as_ref().is_some_and(DiskFile::is_placeholder) {
                 workspace.mark_deleted_file(request.id);
             }
             return Ok(Some(if observation.is_none() { AutoChange::Deleted(request.id) } else { AutoChange::Modified(request.id) }));
         }
+        if request.check_readable && readable {
+            self.failed_reloads.remove(&request.id);
+            return Ok(Some(AutoChange::Modified(request.id)));
+        }
+        entry.2 = read_only;
         if request.read_only != read_only {
             let user_read_only = buffer.is_user_read_only();
             if let Some(file) = &mut buffer.disk_file {

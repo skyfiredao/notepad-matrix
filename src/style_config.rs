@@ -386,6 +386,7 @@ pub(crate) struct ThemeEntry {
     pub name: String,
     pub filename: String,
     definition: Option<Arc<ThemeDefinition>>,
+    baseline: Option<Arc<ThemeDefinition>>,
     document: Option<Arc<Node>>,
     path: Option<PathBuf>,
 }
@@ -419,14 +420,15 @@ impl ThemeEntry {
             lexers.children.push(Node { name: "LexerType".into(), attributes: lexer.attributes.clone(), text: String::new(), children: lexer.styles.iter().map(|style| style_node(style, "WordsStyle")).collect() });
         }
         let globals = Node { name: "GlobalStyles".into(), children: definition.global_styles.iter().map(|style| style_node(style, "WidgetStyle")).collect(), ..Node::default() };
-        Ok(Self { name: if dark { "DarkModeDefault" } else { "Default (stylers.xml)" }.into(), filename, definition: Some(Arc::new(definition)), document: Some(Arc::new(Node { name: "NotepadPlus".into(), children: vec![lexers, globals].into(), ..Node::default() })), path: None })
+        let definition = Arc::new(definition);
+        Ok(Self { name: if dark { "DarkModeDefault" } else { "Default (stylers.xml)" }.into(), filename, definition: Some(definition.clone()), baseline: Some(definition), document: Some(Arc::new(Node { name: "NotepadPlus".into(), children: vec![lexers, globals].into(), ..Node::default() })), path: None })
     }
 
     fn registered(filename: String, path: PathBuf) -> io::Result<Self> {
         let name = if filename == "stylers.xml" { "Default (stylers.xml)".to_owned() } else {
             Path::new(&filename).file_stem().and_then(|name| name.to_str()).ok_or_else(|| invalid("Invalid theme filename"))?.to_owned()
         };
-        Ok(Self { name, filename, definition: None, document: None, path: Some(path) })
+        Ok(Self { name, filename, definition: None, baseline: None, document: None, path: Some(path) })
     }
 
     pub fn reload(&self, store: Option<&ConfigStore>) -> io::Result<Self> {
@@ -461,19 +463,123 @@ impl ThemeEntry {
         for (name, default) in &defaults.lexers {
             if let Some(lexer) = lexers.get_mut(name) {
                 for style in &default.styles {
-                    if !lexer.styles.iter().any(|existing| existing.attributes.get("name") == style.attributes.get("name")) { lexer.styles.push(style.clone()); }
+                    if lexer.styles.iter().any(|existing| existing.id == style.id) {
+                        continue;
+                    }
+                    let style_name = style.attributes.get("name");
+                    let default_unique = style_name.is_some()
+                        && default.styles.iter().filter(|candidate| candidate.attributes.get("name") == style_name).count() == 1;
+                    let lexer_matches = style_name.map_or(0, |_| {
+                        lexer.styles.iter().filter(|existing| existing.attributes.get("name") == style_name).count()
+                    });
+                    if default_unique && lexer_matches == 1
+                        && let Some(existing) = lexer.styles.iter_mut().find(|existing| existing.attributes.get("name") == style_name)
+                    {
+                        existing.id = style.id;
+                        existing.attributes.insert("styleID".into(), style.id.to_string());
+                    } else {
+                        lexer.styles.push(style.clone());
+                    }
                 }
             } else { lexers.insert(name.clone(), default.clone()); }
         }
         for style in &defaults.global_styles {
-            if !global_styles.iter().any(|existing| existing.attributes.get("name") == style.attributes.get("name")) {
+            if global_styles.iter().any(|existing| existing.id == style.id) {
+                continue;
+            }
+            let style_name = style.attributes.get("name");
+            let default_unique = style_name.is_some()
+                && defaults.global_styles.iter().filter(|candidate| candidate.attributes.get("name") == style_name).count() == 1;
+            let global_matches = style_name.map_or(0, |_| {
+                global_styles.iter().filter(|existing| existing.attributes.get("name") == style_name).count()
+            });
+            if default_unique && global_matches == 1
+                && let Some(existing) = global_styles.iter_mut().find(|existing| existing.attributes.get("name") == style_name)
+            {
+                existing.id = style.id;
+                existing.attributes.insert("styleID".into(), style.id.to_string());
+            } else {
                 global_styles.push(style.clone());
             }
         }
         let name = if filename == "stylers.xml" { "Default (stylers.xml)".to_owned() } else {
             Path::new(&filename).file_stem().and_then(|name| name.to_str()).ok_or_else(|| invalid("Invalid theme filename"))?.to_owned()
         };
-        Ok(Self { name, definition: Some(Arc::new(ThemeDefinition { source_path: filename.clone(), lexers, global_styles })), filename, document: Some(Arc::new(document)), path: None })
+        let definition = Arc::new(ThemeDefinition { source_path: filename.clone(), lexers, global_styles });
+        Ok(Self { name, definition: Some(definition.clone()), baseline: Some(definition), filename, document: Some(Arc::new(document)), path: None })
+    }
+
+    fn merge_style_list(base_styles: &[StyleProfile], ours_styles: &[StyleProfile], disk_styles: &mut Vec<StyleProfile>) {
+        for ours in ours_styles {
+            let base = base_styles.iter().find(|s| s.id == ours.id)
+                .or_else(|| base_styles.iter().find(|s| s.attributes.get("name") == ours.attributes.get("name")));
+            let target_index = disk_styles.iter().position(|s| s.id == ours.id)
+                .or_else(|| {
+                    let name = ours.attributes.get("name");
+                    disk_styles.iter().position(|s| s.attributes.get("name") == name)
+                });
+            let target = target_index.and_then(|index| disk_styles.get_mut(index));
+            match (base, target) {
+                (Some(base), Some(disk)) => {
+                    for (key, value) in &ours.attributes {
+                        if base.attributes.get(key) != Some(value) {
+                            disk.attributes.insert(key.clone(), value.clone());
+                        }
+                    }
+                    for key in base.attributes.keys() {
+                        if !ours.attributes.contains_key(key) {
+                            disk.attributes.remove(key);
+                        }
+                    }
+                    if base.keywords != ours.keywords {
+                        disk.keywords = ours.keywords.clone();
+                    }
+                }
+                (None, Some(disk)) => {
+                    *disk = ours.clone();
+                }
+                (_, None) => {
+                    disk_styles.push(ours.clone());
+                }
+            }
+        }
+    }
+
+    pub fn xml_merged(&self, disk_bytes: Option<&[u8]>) -> io::Result<String> {
+        if let Some(bytes) = disk_bytes
+            && let Some(ours) = self.definition.as_deref()
+            && let Some(base) = self.baseline.as_deref()
+            && let Ok(disk_doc) = parse_xml(bytes)
+            && let Ok(mut disk_entry) = Self::from_document(self.filename.clone(), disk_doc)
+            && let Some(disk_def) = disk_entry.definition.as_mut().map(Arc::make_mut)
+        {
+            for (lexer_name, ours_lexer) in &ours.lexers {
+                match (base.lexers.get(lexer_name), disk_def.lexers.get_mut(lexer_name)) {
+                    (Some(base_lexer), Some(disk_lexer)) => {
+                        for (key, value) in &ours_lexer.attributes {
+                            if base_lexer.attributes.get(key) != Some(value) {
+                                disk_lexer.attributes.insert(key.clone(), value.clone());
+                            }
+                        }
+                        for key in base_lexer.attributes.keys() {
+                            if !ours_lexer.attributes.contains_key(key) {
+                                disk_lexer.attributes.remove(key);
+                            }
+                        }
+                        Self::merge_style_list(&base_lexer.styles, &ours_lexer.styles, &mut disk_lexer.styles);
+                    }
+                    (None, Some(disk_lexer)) => {
+                        *disk_lexer = ours_lexer.clone();
+                    }
+                    (_, None) => {
+                        disk_def.lexers.insert(lexer_name.clone(), ours_lexer.clone());
+                    }
+                }
+            }
+            Self::merge_style_list(&base.global_styles, &ours.global_styles, &mut disk_def.global_styles);
+            return disk_entry.xml();
+        }
+        self.xml()
     }
 
     pub fn xml(&self) -> io::Result<String> {
@@ -489,13 +595,22 @@ impl ThemeEntry {
                 let Some(lexer) = node.attribute("name").and_then(|name| definition.lexers.get(name)) else { continue; };
                 node.attributes = lexer.attributes.clone();
                 for child in node.children.iter_mut().filter(|node| node.name == "WordsStyle") {
-                    if let Some(style) = lexer.styles.iter().find(|style| child.attributes.get("name") == style.attributes.get("name")) {
+                    let child_id = child.attribute("styleID").and_then(|id| id.parse::<u16>().ok());
+                    if let Some(style) = child_id
+                        .and_then(|id| lexer.styles.iter().find(|style| style.id == id))
+                        .or_else(|| lexer.styles.iter().find(|style| child.attributes.get("name") == style.attributes.get("name")))
+                    {
                         child.attributes = style.attributes.clone();
                         child.text = style.keywords.clone();
                     }
                 }
                 for style in &lexer.styles {
-                    if !node.children.iter().any(|child| child.name == "WordsStyle" && child.attributes.get("name") == style.attributes.get("name")) { node.children.push(style_node(style, "WordsStyle")); }
+                    if !node.children.iter().any(|child| {
+                        child.name == "WordsStyle"
+                            && child.attribute("styleID").and_then(|id| id.parse::<u16>().ok()) == Some(style.id)
+                    }) {
+                        node.children.push(style_node(style, "WordsStyle"));
+                    }
                 }
             }
         }
@@ -515,7 +630,9 @@ impl ThemeEntry {
 pub(crate) struct StyleConfig {
     pub themes: Vec<ThemeEntry>,
     pub selected: Option<String>,
+    selected_dirty: bool,
     pub global_override: GlobalOverride,
+    pub(crate) baseline_global_override: GlobalOverride,
     pub revision: u64,
 }
 
@@ -535,6 +652,7 @@ impl StyleConfig {
                 for (index, key) in ["fg", "bg", "font", "fontSize", "bold", "italic", "underline"].iter().enumerate() {
                     if flags[*key].as_bool().unwrap_or(false) { config.global_override.toggle(index); }
                 }
+                config.baseline_global_override = config.global_override.clone();
             }
             let default = store.root().join("stylers.xml");
             if default.is_file() { user.push(default); }
@@ -559,6 +677,7 @@ impl StyleConfig {
         if let Some(index) = entries.iter().position(|entry| entry.filename == "stylers.xml") { let entry = entries.remove(index); entries.insert(0, entry); }
         config.themes = entries;
         if config.selected.as_ref().is_some_and(|selected| !config.themes.iter().any(|entry| &entry.filename == selected)) { config.selected = None; }
+        config.selected_dirty = false;
         let index = config.selected_index(dark);
         if let Some(entry) = config.themes.get(index) { config.themes[index] = entry.reload(store)?; }
         Ok(config)
@@ -658,9 +777,18 @@ impl StyleConfig {
         catalog.profiles().iter().find(|language| !language.internal && language.name == *name).map(|language| language.id)
     }
 
+    pub fn ensure_loaded(&mut self, store: Option<&ConfigStore>, dark: bool) -> io::Result<()> {
+        let index = self.selected_index(dark);
+        if let Some(entry) = self.themes.get(index) && entry.definition.is_none() {
+            self.themes[index] = entry.reload(store)?;
+        }
+        Ok(())
+    }
+
     pub fn select(&mut self, index: usize, store: Option<&ConfigStore>) -> io::Result<()> {
         let entry = self.themes.get(index).ok_or_else(|| invalid("No selected theme"))?.reload(store)?;
         self.selected = Some(entry.filename.clone());
+        self.selected_dirty = true;
         self.themes[index] = entry;
         self.revision = self.revision.wrapping_add(1);
         Ok(())
@@ -671,31 +799,188 @@ impl StyleConfig {
         if !path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("xml")) { return Err(invalid("Choose a Notepad++ style theme XML file")); }
         let filename = path.file_name().and_then(|name| name.to_str()).ok_or_else(|| invalid("Invalid theme filename"))?.to_owned();
         let bytes = fs::read(path)?;
+        let document = parse_xml(&bytes)?;
+        let target_filename = format!("themes/{filename}");
+        let mut entry = ThemeEntry::from_document(target_filename, document)?;
         let directory = theme_directory(store)?;
-        atomic_write(&directory.join(&filename), &bytes)?;
-        let entry = ThemeEntry::registered(format!("themes/{filename}"), directory.join(&filename))?;
-        if !self.themes.iter().any(|existing| existing.name == entry.name) { self.themes.push(entry); }
+        let destination = directory.join(&filename);
+        atomic_write(&destination, &bytes)?;
+        entry.path = Some(destination);
+        if let Some(existing) = self.themes.iter_mut().find(|existing| existing.filename == entry.filename || existing.name == entry.name) {
+            *existing = entry;
+        } else {
+            self.themes.push(entry);
+        }
+        self.revision = self.revision.wrapping_add(1);
         Ok(())
     }
 
-    pub fn save_theme(&self, store: &ConfigStore, dark: bool) -> io::Result<()> {
-        let entry = self.themes.get(self.selected_index(dark)).ok_or_else(|| invalid("No selected theme"))?;
+    pub fn discard_theme_at(&mut self, index: usize) {
+        if let Some(entry) = self.themes.get_mut(index) {
+            entry.definition = None;
+            entry.baseline = None;
+            entry.document = None;
+        }
+    }
+
+    pub fn discard_global_override(&mut self) {
+        self.global_override = self.baseline_global_override.clone();
+    }
+
+    pub fn save_theme_at(&mut self, store: &ConfigStore, index: usize) -> io::Result<()> {
+        let entry = self.themes.get(index).ok_or_else(|| invalid("No selected theme"))?;
         let path = if entry.filename == "stylers.xml" {
             store.document_path(Path::new("style-config.json"))?;
             store.root().join("stylers.xml")
         } else { theme_directory(store)?; store.root().join(&entry.filename) };
-        atomic_write(&path, entry.xml()?.as_bytes())
+        let previous = match fs::read(&path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        let xml = entry.xml_merged(previous.as_deref())?;
+        let bytes = xml.as_bytes();
+        atomic_write(&path, bytes)?;
+        if let Ok(doc) = parse_xml(bytes)
+            && let Ok(mut updated) = ThemeEntry::from_document(entry.filename.clone(), doc)
+        {
+            updated.path = Some(path);
+            self.themes[index] = updated;
+            self.revision = self.revision.wrapping_add(1);
+        }
+        Ok(())
     }
 
-    pub fn save(&self, store: &ConfigStore, dark: bool) -> io::Result<()> {
-        self.save_theme(store, dark)?;
-        let filename = self.themes.get(self.selected_index(dark)).ok_or_else(|| invalid("No selected theme"))?.filename.clone();
+    fn save_settings_fields(&mut self, store: &ConfigStore, style_theme: Option<&str>) -> io::Result<()> {
+        let mut merged_override = self.global_override.clone();
         store.update_settings(|settings| {
-            settings["styleTheme"] = filename.into();
-            let flags = &self.global_override;
-            settings["globalOverride"] = serde_json::json!({ "fg": flags.foreground, "bg": flags.background, "font": flags.font, "fontSize": flags.font_size, "bold": flags.bold, "italic": flags.italic, "underline": flags.underline });
+            if let Some(filename) = style_theme {
+                settings["styleTheme"] = filename.into();
+            }
+            let disk = &settings["globalOverride"];
+            let pick = |key: &str, ours: bool, base: bool| {
+                if ours != base { ours } else { disk[key].as_bool().unwrap_or(ours) }
+            };
+            let fg = pick("fg", self.global_override.foreground, self.baseline_global_override.foreground);
+            let bg = pick("bg", self.global_override.background, self.baseline_global_override.background);
+            let font = pick("font", self.global_override.font, self.baseline_global_override.font);
+            let font_size = pick("fontSize", self.global_override.font_size, self.baseline_global_override.font_size);
+            let bold = pick("bold", self.global_override.bold, self.baseline_global_override.bold);
+            let italic = pick("italic", self.global_override.italic, self.baseline_global_override.italic);
+            let underline = pick("underline", self.global_override.underline, self.baseline_global_override.underline);
+            merged_override = GlobalOverride { foreground: fg, background: bg, font, font_size, bold, italic, underline };
+            settings["globalOverride"] = serde_json::json!({ "fg": fg, "bg": bg, "font": font, "fontSize": font_size, "bold": bold, "italic": italic, "underline": underline });
             Ok(())
         })?;
+        self.global_override = merged_override.clone();
+        self.baseline_global_override = merged_override;
+        Ok(())
+    }
+
+    pub fn save_theme(&mut self, store: &ConfigStore, dark: bool) -> io::Result<()> {
+        let index = self.selected_index(dark);
+        self.save_theme_at(store, index)?;
+        if self.global_override != self.baseline_global_override {
+            self.save_settings_fields(store, None)?;
+        }
+        Ok(())
+    }
+
+    pub fn save_with_dirty(&mut self, store: &ConfigStore, dark: bool, dirty_indices: &[usize]) -> io::Result<()> {
+        let selected_index = self.selected_index(dark);
+        let mut indices: Vec<usize> = dirty_indices
+            .iter()
+            .copied()
+            .filter(|&index| index != selected_index && self.themes.get(index).is_some_and(|entry| entry.definition.is_some()))
+            .collect();
+        indices.push(selected_index);
+        let mut written_files: Vec<(usize, PathBuf, Option<Vec<u8>>, Vec<u8>)> = Vec::with_capacity(indices.len());
+        let rollback_all = |written_files: &[(usize, PathBuf, Option<Vec<u8>>, Vec<u8>)]| -> io::Result<()> {
+            let mut last_err = None;
+            for (_, path, previous, written) in written_files.iter().rev() {
+                let current_disk = fs::read(path).ok();
+                if current_disk.as_deref() == Some(written.as_slice()) {
+                    let res = match previous {
+                        Some(bytes) => atomic_write(path, bytes),
+                        None => match fs::remove_file(path) {
+                            Ok(()) => Ok(()),
+                            Err(remove_error) if remove_error.kind() == io::ErrorKind::NotFound => Ok(()),
+                            Err(remove_error) => Err(remove_error),
+                        },
+                    };
+                    if let Err(err) = res {
+                        last_err = Some(err);
+                    }
+                }
+            }
+            match last_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        };
+        for index in indices {
+            let entry = match self.themes.get(index) {
+                Some(entry) => entry,
+                None => {
+                    let _ = rollback_all(&written_files);
+                    return Err(invalid("No selected theme"));
+                }
+            };
+            let path = if entry.filename == "stylers.xml" {
+                if let Err(err) = store.document_path(Path::new("style-config.json")) {
+                    let _ = rollback_all(&written_files);
+                    return Err(err);
+                }
+                store.root().join("stylers.xml")
+            } else {
+                if let Err(err) = theme_directory(store) {
+                    let _ = rollback_all(&written_files);
+                    return Err(err);
+                }
+                store.root().join(&entry.filename)
+            };
+            let previous = match fs::read(&path) {
+                Ok(bytes) => Some(bytes),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => {
+                    let _ = rollback_all(&written_files);
+                    return Err(error);
+                }
+            };
+            let xml = match entry.xml_merged(previous.as_deref()) {
+                Ok(xml) => xml.into_bytes(),
+                Err(error) => {
+                    let _ = rollback_all(&written_files);
+                    return Err(error);
+                }
+            };
+            if let Err(error) = atomic_write(&path, &xml) {
+                let _ = rollback_all(&written_files);
+                return Err(error);
+            }
+            written_files.push((index, path, previous, xml));
+        }
+        let filename = self.themes.get(selected_index).ok_or_else(|| invalid("No selected theme"))?.filename.clone();
+        let selected_changed = self.selected_dirty;
+        if let Err(error) = self.save_settings_fields(store, selected_changed.then_some(filename.as_str())) {
+            return match rollback_all(&written_files) {
+                Ok(()) => Err(error),
+                Err(rollback_error) => Err(io::Error::other(format!("{error}; theme XML rollback failed: {rollback_error}"))),
+            };
+        }
+        if selected_changed {
+            self.selected_dirty = false;
+        }
+        for (index, path, _, xml) in written_files {
+            if let Some(entry) = self.themes.get(index)
+                && let Ok(doc) = parse_xml(&xml)
+                && let Ok(mut updated) = ThemeEntry::from_document(entry.filename.clone(), doc)
+            {
+                updated.path = Some(path);
+                self.themes[index] = updated;
+            }
+        }
+        self.revision = self.revision.wrapping_add(1);
         Ok(())
     }
 }

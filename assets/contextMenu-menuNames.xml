@@ -343,10 +343,10 @@
 <Item id="11011" name="Modified Time Descending"/>
 </Commands></Main></Menu>
 <MiscStrings>
-<contextMenu-styleAlloccurrencesOfToken value="用格式标记全部"/>
-<contextMenu-styleOneToken value="用格式标记选定的文本"/>
-<contextMenu-clearStyle value="清除格式标记"/>
-<contextMenu-PluginCommands value="插件命令"/>
+<contextMenu-styleAlloccurrencesOfToken value="Style all occurrences of token"/>
+<contextMenu-styleOneToken value="Style one token"/>
+<contextMenu-clearStyle value="Clear style"/>
+<contextMenu-PluginCommands value="Plugin commands"/>
 </MiscStrings>
 </Native-Langue>
 </NotepadPlus>

@@ -182,13 +182,15 @@ impl MatrixWindow {
                             requests.push_back((crate::launch::LaunchOptions { files: request.paths, ..Default::default() }, Some(request.during_launch)));
                         }
                     }
-                    if !view.file_preferences_runtime_busy() && !view.file_open_sequence_pending()
+                    if !super::matrix_surface::locked()
+                        && !view.file_preferences_runtime_busy()
+                        && !view.file_open_sequence_pending()
                         && !view.project_workspace_confirmation_pending()
                         && let Some((request, during_launch)) = requests.pop_front()
                     {
                         if let Some(during_launch) = during_launch {
                             view.open_native_file_paths(request.files, during_launch, window, cx);
-                        } else if request.completion.is_some() || request.language.is_some() || request.udl_name.is_some() || request.byte_code_page.is_some() || request.line.is_some() || request.column.is_some() || request.open_session {
+                        } else if request.completion.is_some() || request.language.is_some() || request.udl_name.is_some() || request.byte_code_page.is_some() || request.unicode_format.is_some() || request.open_as_document || request.line.is_some() || request.column.is_some() || request.open_session {
                             view.apply_launch_options(&request, window, cx);
                         } else if !request.files.is_empty() {
                             view.start_open_paths(request.files, window, cx);

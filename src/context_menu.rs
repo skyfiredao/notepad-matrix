@@ -50,7 +50,6 @@ pub(crate) fn into_menu_entries(entries: Vec<ContextMenuEntry>, definitions: &[M
 pub(crate) struct ContextMenu {
     document: Node,
     english_names: BTreeMap<u32, String>,
-    translated_folders: BTreeMap<String, String>,
 }
 
 impl ContextMenu {
@@ -82,9 +81,7 @@ impl ContextMenu {
         let english_names = commands.children.iter().filter_map(|node| {
             Some((node.attribute("id")?.parse().ok()?, purge_menu_label(node.attribute("name")?)))
         }).collect();
-        let mut translated_folders = BTreeMap::new();
-        collect_translations(&english, &mut translated_folders);
-        Ok(Self { document, english_names, translated_folders })
+        Ok(Self { document, english_names })
     }
 
     pub fn ensure_file(store: &ConfigStore) -> io::Result<PathBuf> {
@@ -114,7 +111,7 @@ impl ContextMenu {
         self.document.xml()
     }
 
-    pub fn entries(&self, definitions: &[MenuDefinition]) -> Vec<ContextMenuEntry> {
+    pub fn entries_for_locale(&self, definitions: &[MenuDefinition], locale: &str) -> Vec<ContextMenuEntry> {
         let Some(root) = self.document.child("ScintillaContextMenu") else { return Vec::new(); };
         let items = root.children.iter().filter(|node| node.name == "Item").filter_map(|node| {
             let id = node.attribute("id").and_then(|id| id.parse::<i32>().ok()).filter(|id| *id >= 0);
@@ -132,7 +129,8 @@ impl ContextMenu {
             };
             let folder = node.attribute("FolderName").unwrap_or("");
             let folder = node.attribute("TranslateID")
-                .and_then(|id| self.translated_folders.get(id)).map(String::as_str).unwrap_or(folder);
+                .and_then(|id| crate::localization::localized_string(locale, id))
+                .unwrap_or(folder);
             Some((folder.to_owned(), entry))
         }).collect::<Vec<_>>();
         let mut entries = Vec::new();
@@ -239,13 +237,6 @@ fn localized_menu_label(label: &str) -> String {
         label.truncate(label.len() - 3);
     }
     label
-}
-
-fn collect_translations(node: &Node, translations: &mut BTreeMap<String, String>) {
-    if node.name.starts_with("contextMenu-") && let Some(value) = node.attribute("value") {
-        translations.insert(node.name.clone(), value.to_owned());
-    }
-    for child in &node.children { collect_translations(child, translations); }
 }
 
 fn invalid(message: &str) -> io::Error {

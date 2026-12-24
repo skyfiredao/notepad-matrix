@@ -24,7 +24,9 @@ impl PrintGeometry {
             self.number_width, self.line_height, self.space_width];
         if values.iter().any(|value| !value.is_finite()) || self.width <= 0. || self.height <= 0.
             || self.line_height <= 0. || self.space_width <= 0. || self.inset < 0.
-            || self.number_width < 0. || self.body_bottom < self.body_top + self.line_height {
+            || self.number_width < 0. || self.body_top < 0. || self.body_bottom > self.height
+            || self.body_bottom < self.body_top + self.line_height
+            || self.left() + self.space_width > self.width - self.inset {
             return Err(io::Error::other("print geometry is invalid"));
         }
         Ok(self)
@@ -59,63 +61,43 @@ pub(super) struct PrintUnitMetrics {
 
 pub(super) trait PrintMetrics {
     fn measure(&mut self, value: ByteValue, source: Range<usize>) -> io::Result<PrintUnitMetrics>;
-}
-
-pub(super) enum PrintItem {
-    Unit {
-        source: Range<usize>,
-        value: ByteValue,
-        style: usize,
-        x: f64,
-        y: f64,
-        width: f64,
-    },
-    Number { line: usize, y: f64 },
+    fn measure_text(&mut self, style: usize, text: &str) -> io::Result<f64>;
 }
 
 pub(super) enum PrintRun {
     Text { source: Range<usize>, style: usize, x: f64, y: f64, width: f64 },
+    Tab { style: usize, x: f64, y: f64, width: f64 },
     Representation { value: ByteValue, style: usize, x: f64, y: f64, width: f64 },
     Number { line: usize, y: f64 },
 }
 
-struct PrintRunBuilder {
-    pending: Option<PrintRun>,
+struct PendingRun {
+    source: Range<usize>,
+    style: usize,
+    x: f64,
+    y: f64,
+    text: String,
+    width: f64,
 }
 
-impl PrintRunBuilder {
-    fn flush(&mut self, emit: &mut impl FnMut(PrintRun) -> io::Result<()>) -> io::Result<()> {
-        if let Some(run) = self.pending.take() { emit(run)?; }
-        Ok(())
+fn flush_run(
+    pending: &mut Option<PendingRun>,
+    x: &mut f64,
+    metrics: &mut impl PrintMetrics,
+    emit: &mut impl FnMut(PrintRun) -> io::Result<()>,
+) -> io::Result<()> {
+    if let Some(run) = pending.take() {
+        let exact_width = measured_text(metrics, run.style, &run.text)?;
+        *x = run.x + exact_width;
+        emit(PrintRun::Text {
+            source: run.source,
+            style: run.style,
+            x: run.x,
+            y: run.y,
+            width: exact_width,
+        })?;
     }
-
-    fn push(&mut self, item: PrintItem, emit: &mut impl FnMut(PrintRun) -> io::Result<()>) -> io::Result<()> {
-        match item {
-            PrintItem::Number { line, y } => {
-                self.flush(emit)?;
-                emit(PrintRun::Number { line, y })
-            }
-            PrintItem::Unit { source, value, style, x, y, width } => {
-                if print_unit_is_representation(value) {
-                    self.flush(emit)?;
-                    return emit(PrintRun::Representation { value, style, x, y, width });
-                }
-                if let Some(PrintRun::Text {
-                    source: previous_source, style: previous_style, x: previous_x,
-                    y: previous_y, width: previous_width,
-                }) = self.pending.as_mut()
-                    && previous_source.end == source.start && *previous_style == style
-                    && *previous_y == y && (x - (*previous_x + *previous_width)).abs() <= 0.01 {
-                    previous_source.end = source.end;
-                    *previous_width += width;
-                    return Ok(());
-                }
-                self.flush(emit)?;
-                self.pending = Some(PrintRun::Text { source, style, x, y, width });
-                Ok(())
-            }
-        }
-    }
+    Ok(())
 }
 
 pub(super) struct PrintPageIndex {
@@ -177,29 +159,17 @@ impl PrintPageIndex {
         self.range == *range && self.first_line == first_line && self.geometry == geometry
     }
 
-    pub fn draw_page(
-        &self,
-        bytes: &ByteBuffer,
-        page: usize,
-        metrics: &mut impl PrintMetrics,
-        emit: impl FnMut(PrintItem) -> io::Result<()>,
-    ) -> io::Result<()> {
-        let checkpoint = page.checked_sub(1).and_then(|page| self.pages.get(page)).copied()
-            .ok_or_else(|| io::Error::other("print page is outside the document"))?;
-        scan_page(bytes, self.range.end, checkpoint, self.geometry, metrics, None, emit)?;
-        Ok(())
-    }
-
     pub fn draw_page_runs(
         &self,
         bytes: &ByteBuffer,
         page: usize,
         metrics: &mut impl PrintMetrics,
-        mut emit: impl FnMut(PrintRun) -> io::Result<()>,
+        emit: impl FnMut(PrintRun) -> io::Result<()>,
     ) -> io::Result<()> {
-        let mut builder = PrintRunBuilder { pending: None };
-        self.draw_page(bytes, page, metrics, |item| builder.push(item, &mut emit))?;
-        builder.flush(&mut emit)
+        let checkpoint = page.checked_sub(1).and_then(|page| self.pages.get(page)).copied()
+            .ok_or_else(|| io::Error::other("print page is outside the document"))?;
+        scan_page(bytes, self.range.end, checkpoint, self.geometry, metrics, None, emit)?;
+        Ok(())
     }
 }
 
@@ -223,6 +193,18 @@ fn measured(
     Ok(result)
 }
 
+fn measured_text(
+    metrics: &mut impl PrintMetrics,
+    style: usize,
+    text: &str,
+) -> io::Result<f64> {
+    let width = metrics.measure_text(style, text)?;
+    if !width.is_finite() || width < 0. {
+        return Err(io::Error::other("print text measurement is invalid"));
+    }
+    Ok(width)
+}
+
 fn word_width(
     bytes: &ByteBuffer,
     range: Range<usize>,
@@ -233,11 +215,42 @@ fn word_width(
     let start = range.start;
     let selected = bytes.units_in(range).map_err(io::Error::other)?;
     let mut width = 0.;
+    let mut approx_run_width = 0.;
+    let mut run_style: Option<usize> = None;
+    let mut run_text = String::new();
     for unit in selected {
         check_cancelled(cancelled)?;
         if whitespace(unit.value) { break; }
-        width += measured(metrics, unit.value, start + unit.range.start..start + unit.range.end)?.width;
-        if width > max_width { break; }
+        let metric = measured(metrics, unit.value, start + unit.range.start..start + unit.range.end)?;
+        if print_unit_is_representation(unit.value) {
+            if let Some(style) = run_style.take() {
+                width += measured_text(metrics, style, &run_text)?;
+                run_text.clear();
+                approx_run_width = 0.;
+            }
+            width += metric.width;
+        } else if let ByteValue::Scalar(ch) = unit.value {
+            if run_style != Some(metric.style) {
+                if let Some(style) = run_style.replace(metric.style) {
+                    width += measured_text(metrics, style, &run_text)?;
+                    run_text.clear();
+                    approx_run_width = 0.;
+                }
+            }
+            run_text.push(ch);
+            approx_run_width += metric.width;
+            if width + approx_run_width > max_width {
+                let exact = measured_text(metrics, metric.style, &run_text)?;
+                if width + exact > max_width {
+                    return Ok(width + exact);
+                }
+                approx_run_width = exact;
+            }
+        }
+        if width > max_width { return Ok(width); }
+    }
+    if let Some(style) = run_style {
+        width += measured_text(metrics, style, &run_text)?;
     }
     Ok(width)
 }
@@ -249,7 +262,7 @@ fn scan_page(
     geometry: PrintGeometry,
     metrics: &mut impl PrintMetrics,
     cancelled: Option<&AtomicBool>,
-    mut emit: impl FnMut(PrintItem) -> io::Result<()>,
+    mut emit: impl FnMut(PrintRun) -> io::Result<()>,
 ) -> io::Result<PrintPageEnd> {
     let selected = bytes.units_in(checkpoint.source..end).map_err(io::Error::other)?;
     let start = checkpoint.source;
@@ -259,10 +272,12 @@ fn scan_page(
     let mut y = geometry.body_top;
     let mut has_items = false;
     let mut last_was_eol = false;
+    let mut pending: Option<PendingRun> = None;
     for ByteUnit { range, value } in selected {
         check_cancelled(cancelled)?;
         let source = start + range.start..start + range.end;
         if value == ByteValue::Scalar('\n') && checkpoint.previous_cr {
+            flush_run(&mut pending, &mut x, metrics, &mut emit)?;
             checkpoint.source = source.end;
             checkpoint.previous_cr = false;
             checkpoint.previous_whitespace = true;
@@ -270,15 +285,18 @@ fn scan_page(
             continue;
         }
         if value == ByteValue::Scalar('\u{000c}') && geometry.form_feed_page_break {
+            flush_run(&mut pending, &mut x, metrics, &mut emit)?;
             checkpoint.source = source.end;
             checkpoint.first_row = true;
             checkpoint.previous_cr = false;
             checkpoint.previous_whitespace = true;
-            return Ok(PrintPageEnd { next: Some(checkpoint), has_items, last_was_eol: false });
+            let next = (source.end < end).then_some(checkpoint);
+            return Ok(PrintPageEnd { next, has_items, last_was_eol: false });
         }
         if eol(value) {
+            flush_run(&mut pending, &mut x, metrics, &mut emit)?;
             if checkpoint.first_row && geometry.number_width > 0. {
-                emit(PrintItem::Number { line: checkpoint.line, y })?;
+                emit(PrintRun::Number { line: checkpoint.line, y })?;
                 has_items = true;
             }
             checkpoint.line += 1;
@@ -298,6 +316,7 @@ fn scan_page(
         if !whitespace(value) && checkpoint.previous_whitespace && x > left {
             let width = word_width(bytes, source.start..end, right - left, metrics, cancelled)?;
             if width <= right - left && x + width > right {
+                flush_run(&mut pending, &mut x, metrics, &mut emit)?;
                 x = left;
                 y += geometry.line_height;
                 checkpoint.first_row = false;
@@ -307,33 +326,116 @@ fn scan_page(
                 }
             }
         }
-        let mut advance = geometry.advance(value, metric.width, x);
-        if x + advance > right && x > left {
-            x = left;
-            y += geometry.line_height;
-            checkpoint.first_row = false;
-            if y + geometry.line_height > geometry.body_bottom {
-                checkpoint.source = source.start;
-                return Ok(PrintPageEnd { next: Some(checkpoint), has_items, last_was_eol });
+        if value == ByteValue::Scalar('\t') {
+            flush_run(&mut pending, &mut x, metrics, &mut emit)?;
+            let mut advance = geometry.advance(value, metric.width, x);
+            if x + advance > right && x > left {
+                x = left;
+                y += geometry.line_height;
+                checkpoint.first_row = false;
+                if y + geometry.line_height > geometry.body_bottom {
+                    checkpoint.source = source.start;
+                    return Ok(PrintPageEnd { next: Some(checkpoint), has_items, last_was_eol });
+                }
+                advance = geometry.advance(value, metric.width, x);
             }
-            advance = geometry.advance(value, metric.width, x);
+            if checkpoint.first_row && x == left && geometry.number_width > 0. {
+                emit(PrintRun::Number { line: checkpoint.line, y })?;
+                checkpoint.first_row = false;
+            }
+            let paint_width = advance.min((right - x).max(0.));
+            emit(PrintRun::Tab { style: metric.style, x, y, width: paint_width })?;
+            has_items = true;
+            x += advance;
+        } else if print_unit_is_representation(value) {
+            flush_run(&mut pending, &mut x, metrics, &mut emit)?;
+            if x + metric.width > right && x > left {
+                x = left;
+                y += geometry.line_height;
+                checkpoint.first_row = false;
+                if y + geometry.line_height > geometry.body_bottom {
+                    checkpoint.source = source.start;
+                    return Ok(PrintPageEnd { next: Some(checkpoint), has_items, last_was_eol });
+                }
+            }
+            if checkpoint.first_row && x == left && geometry.number_width > 0. {
+                emit(PrintRun::Number { line: checkpoint.line, y })?;
+                checkpoint.first_row = false;
+            }
+            let paint_width = metric.width.min((right - x).max(0.));
+            emit(PrintRun::Representation { value, style: metric.style, x, y, width: paint_width })?;
+            has_items = true;
+            x += paint_width;
+        } else if let ByteValue::Scalar(ch) = value {
+            let extends = pending.as_ref().is_some_and(|run| {
+                run.style == metric.style && run.y == y && run.source.end == source.start
+            });
+            if extends {
+                let run = pending.as_mut().expect("checked");
+                let approx_width = run.width + metric.width;
+                run.text.push(ch);
+                let new_width = if run.x + approx_width + metric.width * 2.0 > right {
+                    measured_text(metrics, run.style, &run.text)?
+                } else {
+                    approx_width
+                };
+                if run.x + new_width > right && x > left {
+                    run.text.pop();
+                    flush_run(&mut pending, &mut x, metrics, &mut emit)?;
+                    x = left;
+                    y += geometry.line_height;
+                    checkpoint.first_row = false;
+                    if y + geometry.line_height > geometry.body_bottom {
+                        checkpoint.source = source.start;
+                        return Ok(PrintPageEnd { next: Some(checkpoint), has_items, last_was_eol });
+                    }
+                    if checkpoint.first_row && x == left && geometry.number_width > 0. {
+                        emit(PrintRun::Number { line: checkpoint.line, y })?;
+                        checkpoint.first_row = false;
+                    }
+                    let text = ch.to_string();
+                    let width = measured_text(metrics, metric.style, &text)?;
+                    pending = Some(PendingRun { source: source.clone(), style: metric.style, x, y, text, width });
+                    x += width;
+                } else {
+                    run.source.end = source.end;
+                    run.width = new_width;
+                    x = run.x + new_width;
+                }
+            } else {
+                flush_run(&mut pending, &mut x, metrics, &mut emit)?;
+                let text = ch.to_string();
+                let width = measured_text(metrics, metric.style, &text)?;
+                if x + width > right && x > left {
+                    x = left;
+                    y += geometry.line_height;
+                    checkpoint.first_row = false;
+                    if y + geometry.line_height > geometry.body_bottom {
+                        checkpoint.source = source.start;
+                        return Ok(PrintPageEnd { next: Some(checkpoint), has_items, last_was_eol });
+                    }
+                }
+                if checkpoint.first_row && x == left && geometry.number_width > 0. {
+                    emit(PrintRun::Number { line: checkpoint.line, y })?;
+                    checkpoint.first_row = false;
+                }
+                pending = Some(PendingRun { source: source.clone(), style: metric.style, x, y, text, width });
+                x += width;
+            }
+            has_items = true;
         }
-        if checkpoint.first_row && x == left && geometry.number_width > 0. {
-            emit(PrintItem::Number { line: checkpoint.line, y })?;
-            checkpoint.first_row = false;
-        }
-        if value != ByteValue::Scalar('\t') {
-            emit(PrintItem::Unit { source: source.clone(), value, style: metric.style,
-                x, y, width: metric.width })?;
-        }
-        has_items = true;
-        x += advance;
         checkpoint.source = source.end;
         checkpoint.previous_cr = false;
         checkpoint.previous_whitespace = whitespace(value);
         last_was_eol = false;
     }
+    flush_run(&mut pending, &mut x, metrics, &mut emit)?;
     Ok(PrintPageEnd { next: None, has_items, last_was_eol })
+}
+
+pub(super) fn line_number_sample(max_line: usize) -> String {
+    let digits = max_line.max(1).to_string().len().max(5);
+    format!("{}   ", "9".repeat(digits))
 }
 
 fn check_cancelled(cancelled: Option<&AtomicBool>) -> io::Result<()> {

@@ -14,11 +14,21 @@ struct Target {
     source_key: String,
 }
 
+#[derive(Clone, Default)]
+struct SavedFileState {
+    filter: String,
+    sorted: bool,
+    collapsed: std::collections::BTreeSet<String>,
+}
+
 pub(super) struct FunctionListState {
     model: FunctionListModel,
     filter: gpui::Entity<text_field::TextField>,
     tree_focus: FocusHandle,
+    tree_scroll: gpui::ScrollHandle,
     target: Option<Target>,
+    parsed_target: Option<Target>,
+    saved_states: std::collections::BTreeMap<crate::workspace::BufferId, SavedFileState>,
     parse_task: Option<gpui::Task<()>>,
     parse_request: Option<Arc<()>>,
     selected: usize,
@@ -47,7 +57,10 @@ impl FunctionListState {
             model: FunctionListModel::default(),
             filter,
             tree_focus: cx.focus_handle(),
+            tree_scroll: gpui::ScrollHandle::new(),
             target: None,
+            parsed_target: None,
+            saved_states: std::collections::BTreeMap::new(),
             parse_task: None,
             parse_request: None,
             selected: 0,
@@ -160,14 +173,43 @@ impl MatrixWindow {
                 return;
             }
         };
-        self.function_list
-            .model
-            .apply_result(Ok(ParseOutcome::NoParser));
+        let live: std::collections::BTreeSet<_> = self.workspace.buffers().iter().map(|buffer| buffer.id()).collect();
+        self.function_list.saved_states.retain(|id, _| live.contains(id));
+        let previous_buffer = self.function_list.target.as_ref().map(|current| current.buffer);
+        let same_buffer = previous_buffer == Some(target.buffer);
+        if let Some(old_buffer) = previous_buffer && live.contains(&old_buffer) {
+            self.function_list.saved_states.insert(
+                old_buffer,
+                SavedFileState {
+                    filter: self.function_list.filter.read(cx).text(),
+                    sorted: self.function_list.model.sorted(),
+                    collapsed: self.function_list.model.collapsed().clone(),
+                },
+            );
+        }
         self.function_list.target = Some(target.clone());
-        self.function_list.selected = 0;
-        self.function_list
-            .filter
-            .update(cx, |field, cx| field.set_text("", window, cx));
+        if !same_buffer {
+            self.function_list.parsed_target = None;
+            self.function_list.model.apply_result_keeping_state(Ok(ParseOutcome::NoParser));
+            self.function_list.selected = 0;
+            if let Some(saved) = self.function_list.saved_states.get(&target.buffer).cloned() {
+                self.function_list
+                    .model
+                    .set_view_state(saved.filter.clone(), saved.sorted, saved.collapsed);
+                self.function_list
+                    .filter
+                    .update(cx, |field, cx| field.set_text(&saved.filter, window, cx));
+            } else {
+                self.function_list.model.set_view_state(
+                    String::new(),
+                    self.function_list.model.default_sort(),
+                    std::collections::BTreeSet::new(),
+                );
+                self.function_list
+                    .filter
+                    .update(cx, |field, cx| field.set_text("", window, cx));
+            }
+        }
         let request = Arc::new(());
         self.function_list.parse_request = Some(request.clone());
         let text = self.editor().committed_text();
@@ -190,9 +232,16 @@ impl MatrixWindow {
                     return;
                 }
                 view.function_list.parse_request = None;
+                view.function_list.parsed_target = Some(target);
                 let filter = view.function_list.filter.read(cx).text();
-                view.function_list.model.apply_result(result);
+                view.function_list.model.apply_result_keeping_state(result);
                 view.function_list.model.set_filter(filter);
+                let row_count = view.function_list.model.rows().len();
+                if row_count == 0 {
+                    view.function_list.selected = 0;
+                } else {
+                    view.function_list.selected = view.function_list.selected.min(row_count - 1);
+                }
                 cx.notify();
             }) {
                 eprintln!("Function List parser lost its document: {error}");
@@ -222,13 +271,25 @@ impl MatrixWindow {
         if self.function_list_target().as_ref().ok() != self.function_list.target.as_ref() {
             return;
         }
-        let Some(current) = &self.function_list.target else {
+        let Some(current) = &self.function_list.parsed_target else {
             return;
         };
         if *current != target || self.editor().marked_range().is_some() {
             return;
         }
-        let position = ByteOffset(jump_byte);
+        let position = match self.editor().document().projection().source_position(
+            crate::byte_projection::DisplayByteOffset(jump_byte),
+            crate::byte_projection::Affinity::Before,
+        ) {
+            Ok(position) => position,
+            Err(error) => {
+                self.notify_editor_error(error.to_string(), cx);
+                return;
+            }
+        };
+        if let Ok(line) = self.editor().document().byte_snapshot().line_index(position.0) {
+            self.ensure_editor_line_visible(line);
+        }
         let result = self.editor_mut().select(Selection {
             anchor: position,
             head: position,
@@ -240,7 +301,23 @@ impl MatrixWindow {
     }
 
     fn toggle_function_list_sort(&mut self, cx: &mut Context<Self>) {
+        let selected_key = self
+            .function_list
+            .model
+            .rows()
+            .get(self.function_list.selected)
+            .map(|row| (row.name.clone(), row.jump_byte));
         self.function_list.model.toggle_sort();
+        if let Some((name, jump_byte)) = selected_key
+            && let Some(index) = self
+                .function_list
+                .model
+                .rows()
+                .iter()
+                .position(|row| row.name == name && row.jump_byte == jump_byte)
+        {
+            self.function_list.selected = index;
+        }
         cx.notify();
     }
 
@@ -332,7 +409,7 @@ impl MatrixWindow {
         let preference_enabled =
             self.function_list.preference_ready && self.function_list.pending_preference.is_none();
         let rows = self.function_list.model.rows();
-        let target = self.function_list.target.clone();
+        let target = self.function_list.parsed_target.clone();
         let parsed = matches!(self.function_list.model.outcome(), ParseOutcome::Parsed(_));
         let dark = self.dark;
         let button = |id: &'static str, label: &'static str| {
@@ -469,20 +546,24 @@ impl MatrixWindow {
                         .min_h(px(0.))
                         .w_full()
                         .overflow_y_scroll()
+                        .track_scroll(&self.function_list.tree_scroll)
                         .bg(rgb(if dark { 0x1e1e1e } else { 0xffffff }))
                         .on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, window, cx| {
                             let rows = view.function_list.model.rows();
                             if rows.is_empty() {
                                 return;
                             }
+                            let root_offset = usize::from(matches!(view.function_list.model.outcome(), ParseOutcome::Parsed(_)));
                             match event.keystroke.key.as_str() {
                                 "up" => {
                                     view.function_list.selected =
-                                        view.function_list.selected.saturating_sub(1)
+                                        view.function_list.selected.saturating_sub(1);
+                                    view.function_list.tree_scroll.scroll_to_item(view.function_list.selected + root_offset);
                                 }
                                 "down" => {
                                     view.function_list.selected =
-                                        (view.function_list.selected + 1).min(rows.len() - 1)
+                                        (view.function_list.selected + 1).min(rows.len() - 1);
+                                    view.function_list.tree_scroll.scroll_to_item(view.function_list.selected + root_offset);
                                 }
                                 "left" | "right" => {
                                     if let Some(row) =
@@ -491,15 +572,15 @@ impl MatrixWindow {
                                                 && row.expanded != (event.keystroke.key == "right")
                                         })
                                     {
-                                        view.function_list.model.toggle_expanded(row.jump_byte);
+                                        view.function_list.model.toggle_expanded(&row.collapse_key);
                                     }
                                 }
                                 "enter" => {
                                     if let Some(row) = rows.get(view.function_list.selected) {
                                         if row.has_children {
-                                            view.function_list.model.toggle_expanded(row.jump_byte);
+                                            view.function_list.model.toggle_expanded(&row.collapse_key);
                                         } else if let Some(target) =
-                                            view.function_list.target.clone()
+                                            view.function_list.parsed_target.clone()
                                         {
                                             view.jump_function_list(
                                                 row.jump_byte,
@@ -528,6 +609,8 @@ impl MatrixWindow {
                         })
                         .children(rows.into_iter().enumerate().map(|(index, row)| {
                             let jump_byte = row.jump_byte;
+                            let collapse_key = row.collapse_key.clone();
+                            let collapse_key_click = row.collapse_key.clone();
                             let has_children = row.has_children;
                             let target = target.clone();
                             let prefix = if has_children {
@@ -555,7 +638,7 @@ impl MatrixWindow {
                                         .child(prefix)
                                         .when(has_children, |expander| {
                                             expander.on_click(cx.listener(move |view, _, _, cx| {
-                                                view.function_list.model.toggle_expanded(jump_byte);
+                                                view.function_list.model.toggle_expanded(&collapse_key);
                                                 cx.notify();
                                                 cx.stop_propagation();
                                             }))
@@ -569,7 +652,7 @@ impl MatrixWindow {
                                         view.function_list.selected = index;
                                         if event.click_count() == 2 {
                                             if has_children {
-                                                view.function_list.model.toggle_expanded(jump_byte);
+                                                view.function_list.model.toggle_expanded(&collapse_key_click);
                                             } else if let Some(target) = target.clone() {
                                                 view.jump_function_list(
                                                     jump_byte, target, window, cx,

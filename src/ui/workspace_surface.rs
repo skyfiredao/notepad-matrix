@@ -143,27 +143,33 @@ impl MatrixWindow {
     }
 
     fn scrollable_tab_index(&self, pane: ViewId, id: BufferId) -> Option<usize> {
+        let single_row = !self.tab_vertical && !self.tab_multiline;
         self.workspace
             .view_buffer_ids(pane)
             .iter()
             .filter(|id| {
-                self.workspace
-                    .buffers()
-                    .iter()
-                    .any(|buffer| buffer.id() == **id && !buffer.is_pinned())
+                single_row
+                    || self
+                        .workspace
+                        .buffers()
+                        .iter()
+                        .any(|buffer| buffer.id() == **id && !buffer.is_pinned())
             })
             .position(|candidate| *candidate == id)
     }
 
     fn scrollable_tab_count(&self, pane: ViewId) -> usize {
+        let single_row = !self.tab_vertical && !self.tab_multiline;
         self.workspace
             .view_buffer_ids(pane)
             .iter()
             .filter(|id| {
-                self.workspace
-                    .buffers()
-                    .iter()
-                    .any(|buffer| buffer.id() == **id && !buffer.is_pinned())
+                single_row
+                    || self
+                        .workspace
+                        .buffers()
+                        .iter()
+                        .any(|buffer| buffer.id() == **id && !buffer.is_pinned())
             })
             .count()
     }
@@ -333,6 +339,12 @@ impl MatrixWindow {
             } else {
                 self.move_to_other_view(window, cx);
             }
+            if let Some(target) = target_index {
+                let _ = self.workspace.move_tab(drag.buffer, target);
+                self.scroll_active_tab_into_view();
+                self.synchronize_recovery(cx);
+                cx.notify();
+            }
         } else if let Some(target) = target_index {
             match self.workspace.move_tab(drag.buffer, target) {
                 Ok(true) => {
@@ -377,6 +389,8 @@ impl MatrixWindow {
         self.update_file_prompt_directory();
         let overwrite = self.overwrite_mode;
         self.editor_mut().set_overwrite(overwrite);
+        let tabs = self.editing_tab_preferences(self.workspace.active().language());
+        self.editor_mut().set_tab_preferences(tabs);
         if self.monitoring_active() {
             self.editor_mut().set_read_only(true);
         }
@@ -1091,7 +1105,7 @@ impl MatrixWindow {
         let mut pinned_tabs = Vec::new();
         let mut scrollable_tabs = Vec::new();
         for (pinned, tab) in rendered_tabs {
-            if pinned {
+            if pinned && (vertical || multiline) {
                 pinned_tabs.push(tab);
             } else {
                 scrollable_tabs.push(tab);

@@ -306,7 +306,7 @@ pub fn parse_with_cancel(source: &str, mut cancelled: impl FnMut() -> bool) -> O
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Destination {
     Fragment(String),
-    Local(PathBuf),
+    Local(PathBuf, Option<String>),
     External(String),
     Blocked,
 }
@@ -353,9 +353,31 @@ pub fn heading_targets(document: &Node) -> Vec<(String, usize)> {
     targets
 }
 
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[index + 1] as char).to_digit(16),
+                (bytes[index + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            index += 3;
+            continue;
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_owned())
+}
+
 pub fn resolve_destination(destination: &str, base: Option<&Path>) -> Destination {
     if let Some(fragment) = destination.strip_prefix('#') {
-        return Destination::Fragment(fragment.to_owned());
+        return Destination::Fragment(percent_decode(fragment).to_lowercase());
     }
     let resolved = url::Url::parse(destination).ok().or_else(|| {
         let base = if destination.starts_with('/') {
@@ -370,9 +392,12 @@ pub fn resolve_destination(destination: &str, base: Option<&Path>) -> Destinatio
     };
     match resolved.scheme() {
         "http" | "https" | "mailto" => Destination::External(resolved.into()),
-        "file" => resolved
-            .to_file_path()
-            .map_or(Destination::Blocked, Destination::Local),
+        "file" => {
+            let fragment = resolved.fragment().map(str::to_owned);
+            resolved
+                .to_file_path()
+                .map_or(Destination::Blocked, |path| Destination::Local(path, fragment))
+        }
         _ => Destination::Blocked,
     }
 }
@@ -383,6 +408,7 @@ pub struct Media {
     pub navigation: Option<String>,
     pub alt: String,
     pub title: String,
+    pub offset: usize,
 }
 
 #[derive(Clone)]
@@ -415,6 +441,7 @@ fn prepare_inline(nodes: &[Node]) -> PreparedInline {
                 navigation: style.link,
                 alt: node.plain_text(),
                 title: title.clone(),
+                offset: inline.text.len(),
             }),
             _ => {
                 match &node.kind {

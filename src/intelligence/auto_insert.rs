@@ -3,7 +3,6 @@ use crate::editor::{
 };
 use crate::input::EditorSession;
 use crate::syntax::Language;
-use ropey::LineType;
 
 pub const OPTIONS: [(&str, &str); 6] = [
     ("parentheses", "Parentheses ( )"),
@@ -70,40 +69,40 @@ pub struct Tracker {
 }
 
 impl Tracker {
-    fn prune(&mut self, text: &str, character: char, position: usize) {
+    fn prune(&mut self, bytes: &crate::byte_buffer::ByteBuffer, character: char, position: usize) {
         if matches!(character, '\r' | '\n') {
             self.inserted.clear();
             return;
         }
-        let snapshot = ropey::Rope::from_str(text);
-        let line = snapshot.byte_to_line_idx(position, LineType::LF_CR);
+        let Ok(line) = bytes.line_index(position.min(bytes.len())) else {
+            self.inserted.clear();
+            return;
+        };
         self.inserted.retain(|(_, at)| {
-            *at < position
-                && snapshot.is_char_boundary(*at)
-                && snapshot.byte_to_line_idx(*at, LineType::LF_CR) == line
+            *at < position && bytes.line_index(*at).is_ok_and(|row| row == line)
         });
     }
 
-    fn find_close(&mut self, text: &str, start: u8, end: u8, caret: usize) -> Option<usize> {
-        let snapshot = ropey::Rope::from_str(text);
-        let line = snapshot.byte_to_line_idx(caret, LineType::LF_CR);
+    fn find_close(
+        &mut self,
+        bytes: &crate::byte_buffer::ByteBuffer,
+        start: u8,
+        end: u8,
+        caret: usize,
+    ) -> Option<usize> {
+        let line = bytes.line_index(caret.min(bytes.len())).ok()?;
+        let tail = bytes.slice(caret..bytes.len()).ok()?.to_vec();
         for index in (0..self.inserted.len()).rev() {
             let (character, at) = self.inserted[index];
             if character != start {
                 continue;
             }
             self.inserted.remove(index);
-            if at >= caret
-                || !snapshot.is_char_boundary(at)
-                || snapshot.byte_to_line_idx(at, LineType::LF_CR) != line
-            {
+            if at >= caret || bytes.line_index(at).ok() != Some(line) {
                 continue;
             }
-            let next = text.as_bytes()[caret..]
-                .iter()
-                .position(|byte| *byte != b' ')?
-                + caret;
-            return (text.as_bytes()[next] == end).then_some(next);
+            let next = tail.iter().position(|byte| *byte != b' ')?;
+            return (tail[next] == end).then_some(caret + next);
         }
         None
     }
@@ -115,24 +114,28 @@ impl Tracker {
         settings: &Settings,
         language: Language,
     ) -> Result<(), EditError> {
-        let text = editor.committed_text();
+        let bytes = editor.document().byte_snapshot();
         let caret = editor.selection().head.0;
-        if caret == 0 {
+        if caret == 0 || caret > bytes.len() {
             return Ok(());
         }
         if !character.is_ascii() {
-            self.prune(&text, '\0', caret - 1);
+            self.prune(&bytes, '\0', caret - 1);
             return Ok(());
         }
         let ch = character as u8;
-        let previous = text
-            .as_bytes()
-            .get(caret.wrapping_sub(2))
-            .copied()
-            .unwrap_or(0);
-        let next = text.as_bytes().get(caret).copied().unwrap_or(0);
+        let previous = if caret >= 2 {
+            bytes.slice(caret - 2..caret - 1).ok().and_then(|s| s.to_vec().first().copied()).unwrap_or(0)
+        } else {
+            0
+        };
+        let next = if caret < bytes.len() {
+            bytes.slice(caret..caret + 1).ok().and_then(|s| s.to_vec().first().copied()).unwrap_or(0)
+        } else {
+            0
+        };
         let blank = |ch| matches!(ch, b' ' | b'\t' | b'\n' | b'\r' | 0);
-        let next_blank = matches!(next, b' ' | b'\t' | b'\n' | b'\r') || caret == text.len();
+        let next_blank = matches!(next, b' ' | b'\t' | b'\n' | b'\r') || caret == bytes.len();
         if let Some((_, close)) = settings
             .user_pairs
             .iter()
@@ -156,7 +159,7 @@ impl Tracker {
                 return Ok(());
             }
             if flag >= 3
-                && let Some(at) = self.find_close(&text, ch, ch, caret)
+                && let Some(at) = self.find_close(&bytes, ch, ch, caret)
             {
                 return change(editor, at..at + 1, String::new(), at);
             }
@@ -170,7 +173,7 @@ impl Tracker {
                     || (blank(previous) && matches!(next, b')' | b']' | b'}'))
             };
             if can_insert {
-                self.prune(&text, character, caret - 1);
+                self.prune(&bytes, character, caret - 1);
                 self.inserted.push((ch, caret - 1));
                 change(editor, caret..caret, char::from(close).to_string(), caret)?;
             }
@@ -181,18 +184,18 @@ impl Tracker {
             _ => None,
         } {
             if settings.flags[flag]
-                && let Some(at) = self.find_close(&text, open, ch, caret)
+                && let Some(at) = self.find_close(&bytes, open, ch, caret)
             {
                 change(editor, at..at + 1, String::new(), at)?;
             }
         } else if ch == b'>' {
             if settings.flags[5]
-                && let Some(close) = close_tag(&text, caret, language)?
+                && let Some(close) = close_tag(&bytes, caret, language)?
             {
                 change(editor, caret..caret, close, caret)?;
             }
         } else {
-            self.prune(&text, character, caret - 1);
+            self.prune(&bytes, character, caret - 1);
         }
         Ok(())
     }
@@ -224,7 +227,11 @@ fn change(
     )
 }
 
-fn close_tag(text: &str, caret: usize, language: Language) -> Result<Option<String>, EditError> {
+fn close_tag(
+    bytes: &crate::byte_buffer::ByteBuffer,
+    caret: usize,
+    language: Language,
+) -> Result<Option<String>, EditError> {
     let Language::Builtin(id) = language else {
         return Ok(None);
     };
@@ -237,26 +244,37 @@ fn close_tag(text: &str, caret: usize, language: Language) -> Result<Option<Stri
         return Ok(None);
     };
     let html = profile.name == "html";
+    let before_bytes = bytes
+        .slice(0..caret.saturating_sub(1))
+        .map_err(|error| EditError::Storage(error.to_string()))?
+        .to_vec();
+    if before_bytes.ends_with(b"/") || before_bytes.ends_with(b"--") {
+        return Ok(None);
+    }
+    let Some(start) = before_bytes.iter().rposition(|&byte| byte == b'<') else {
+        return Ok(None);
+    };
     if html {
-        let lexed = crate::lexers::lex(text, profile)
+        let prefix = String::from_utf8_lossy(&before_bytes);
+        let display_caret = prefix.len() + 1;
+        let all = bytes
+            .slice(0..bytes.len())
+            .map_err(|error| EditError::Storage(error.to_string()))?
+            .to_vec();
+        let text = String::from_utf8_lossy(&all);
+        let lexed = crate::lexers::lex(&text, profile)
             .map_err(|error| EditError::Storage(error.to_string()))?;
         let span = lexed
             .spans
             .iter()
-            .find(|span| span.range.contains(&caret))
+            .find(|span| span.range.contains(&display_caret))
             .or_else(|| lexed.spans.last());
         if span.is_some_and(|span| span.style >= 40) {
             return Ok(None);
         }
     }
-    let before = &text[..caret.saturating_sub(1)];
-    if before.ends_with('/') || before.ends_with("--") {
-        return Ok(None);
-    }
-    let Some(start) = before.rfind('<') else {
-        return Ok(None);
-    };
-    let head = before[start..]
+    let tag_slice = String::from_utf8_lossy(&before_bytes[start..]);
+    let head = tag_slice
         .split(|ch: char| ch.is_ascii_whitespace() || ch == '>')
         .next()
         .unwrap_or("");
@@ -275,7 +293,7 @@ fn close_tag(text: &str, caret: usize, language: Language) -> Result<Option<Stri
             "param", "source", "track", "wbr", "!doctype",
         ]
         .iter()
-        .any(|tag| name.to_ascii_lowercase().starts_with(tag))
+        .any(|tag| name.eq_ignore_ascii_case(tag))
     {
         return Ok(None);
     }

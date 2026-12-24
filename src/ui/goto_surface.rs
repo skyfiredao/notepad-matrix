@@ -68,6 +68,12 @@ impl MatrixWindow {
         cx.notify();
     }
 
+    pub(super) fn sync_goto_if_visible(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.goto_visible {
+            self.update_goto_numbers(window, cx);
+        }
+    }
+
     fn update_goto_numbers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let document = self.editor().document();
         let bytes = document.byte_snapshot();
@@ -127,6 +133,9 @@ impl MatrixWindow {
             Ok(target) => target,
             Err(error) => { self.notify_editor_error(error.to_string(), cx); return; }
         };
+        if self.goto.offset {
+            self.record_macro_step(crate::macros::MacroStep::GoToOffset(target));
+        }
         let line = match bytes.line_index(target) {
             Ok(line) => line,
             Err(error) => { self.notify_editor_error(error.to_string(), cx); return; }

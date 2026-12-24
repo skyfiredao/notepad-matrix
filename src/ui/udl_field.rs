@@ -605,18 +605,30 @@ impl EntityInputHandler for Field {
         self.changed(result, window, cx);
     }
 
-    fn bounds_for_range(&mut self, range: Range<usize>, _: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
+    fn bounds_for_range(&mut self, range: Range<usize>, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) -> Option<Bounds<Pixels>> {
         let bytes = editor_surface::byte_range(&self.state.display_snapshot(), range).ok()?;
-        let layout = self.current_layout()?;
+        let live;
+        let layout = if let Some(layout) = self.current_layout() {
+            layout
+        } else {
+            live = self.make_layout(bounds, window, cx);
+            &live
+        };
         let row = &layout.rows[layout.row_at(bytes.start.0)?];
         let end = bytes.end.0.min(row.end);
         Some(Bounds::new(point(row.origin.x + row.line.x_for_index(bytes.start.0 - row.start), row.origin.y),
             size((row.line.x_for_index(end - row.start) - row.line.x_for_index(bytes.start.0 - row.start)).max(px(1.)), line_height())))
     }
 
-    fn selection_bounds_for_range(&mut self, range: Range<usize>, _: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Vec<Bounds<Pixels>> {
+    fn selection_bounds_for_range(&mut self, range: Range<usize>, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) -> Vec<Bounds<Pixels>> {
         let Ok(bytes) = editor_surface::byte_range(&self.state.display_snapshot(), range) else { return Vec::new(); };
-        let Some(layout) = self.current_layout() else { return Vec::new(); };
+        let live;
+        let layout = if let Some(layout) = self.current_layout() {
+            layout
+        } else {
+            live = self.make_layout(bounds, window, cx);
+            &live
+        };
         let caret_row = layout.row_at(bytes.start.0);
         layout.rows.iter().enumerate().skip(layout.first_row).take(layout.visible_rows + 1)
             .filter_map(|(index, row)| {

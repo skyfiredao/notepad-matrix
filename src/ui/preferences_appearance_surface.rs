@@ -552,6 +552,9 @@ impl MatrixWindow {
         }
         if self.dark != dark {
             self.dark = dark;
+            if let Err(error) = self.style_config.config.ensure_loaded(self.settings_store.as_ref(), dark) {
+                self.notify_editor_error(error.to_string(), cx);
+            }
             self.builtin.syntax_cache = None;
             self.syntax_cache = None;
         }

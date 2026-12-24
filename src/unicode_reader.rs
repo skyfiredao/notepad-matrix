@@ -6,7 +6,8 @@ pub(crate) struct Utf16Reader {
 impl Utf16Reader {
     pub(crate) fn convert(&mut self, input: &[u8], big_endian: bool) -> Vec<u8> {
         let mut output = Vec::new();
-        for pair in input.as_chunks::<2>().0 {
+        let chunks = input.as_chunks::<2>();
+        for pair in chunks.0 {
             let unit = if big_endian {
                 u16::from_be_bytes(*pair)
             } else {
@@ -22,9 +23,14 @@ impl Utf16Reader {
                         (0x80 | ((code >> 6) & 0x3f)) as u8,
                         (0x80 | (code & 0x3f)) as u8,
                     ]);
+                    continue;
                 }
-            } else if (0xd800..0xdc00).contains(&unit) {
+                output.extend_from_slice("\u{fffd}".as_bytes());
+            }
+            if (0xd800..0xdc00).contains(&unit) {
                 self.high = Some(unit);
+            } else if (0xdc00..0xe000).contains(&unit) {
+                output.extend_from_slice("\u{fffd}".as_bytes());
             } else if unit < 0x80 {
                 output.push(unit as u8);
             } else if unit < 0x800 {
@@ -37,6 +43,12 @@ impl Utf16Reader {
                     (0x80 | (unit & 0x3f)) as u8,
                 ]);
             }
+        }
+        if self.high.take().is_some() {
+            output.extend_from_slice("\u{fffd}".as_bytes());
+        }
+        if !chunks.1.is_empty() {
+            output.extend_from_slice("\u{fffd}".as_bytes());
         }
         output
     }

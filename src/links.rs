@@ -129,7 +129,7 @@ fn scheme_start(text: &str, from: usize, schemes: &[String]) -> Option<(usize, u
             {
                 return Some((begin, byte + 1));
             }
-            Some(_) if !ch.is_ascii_alphabetic() => start = None,
+            Some(_) if !(ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.')) => start = None,
             _ => {}
         }
         previous = Some(ch);

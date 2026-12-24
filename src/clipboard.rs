@@ -35,25 +35,24 @@ pub fn binary_selection(
 ) -> Result<Option<Vec<u8>>, crate::editor::EditError> {
     let selections = editor.selections();
     if selections.ranges().iter().all(|range| range.is_empty()) { return Ok(None); }
-    let separator = if selections.ranges().len() > 1 { editor.line_ending().as_str().len() } else { 0 };
-    let length = selections.ranges().iter().try_fold(0usize, |length, selected| {
-        length.checked_add(selected.selection.range().end.0 - selected.selection.range().start.0)
-            .and_then(|length| length.checked_add(separator))
-            .ok_or_else(|| crate::editor::EditError::Storage("binary clipboard length overflow".into()))
-    })?;
-    if length == 0 { return Ok(None); }
-    let mut range = selections.primary().selection.range();
+    let snapshot = editor.document().byte_snapshot();
+    let eol = editor.line_ending().as_str().as_bytes();
+    let multi = selections.ranges().len() > 1;
+    let mut ranges: Vec<_> = selections.ranges().iter().map(|selected| selected.selection.range()).collect();
     if selections.is_rectangular() {
-        for selected in selections.ranges() {
-            let selected = selected.selection.range();
-            range.start = range.start.min(selected.start);
-            range.end = range.end.max(selected.end);
-        }
+        ranges.sort_by_key(|range| range.start);
     }
-    let mut bytes = editor.document().byte_snapshot().slice(range.start.0..range.end.0)
-        .map_err(|error| crate::editor::EditError::Storage(error.to_string()))?.to_vec();
-    bytes.truncate(length);
-    bytes.resize(length, 0);
+    let mut bytes = Vec::new();
+    for (index, range) in ranges.into_iter().enumerate() {
+        if multi && index > 0 {
+            bytes.extend_from_slice(eol);
+        }
+        let chunk = snapshot
+            .slice(range.start.0..range.end.0)
+            .map_err(|error| crate::editor::EditError::Storage(error.to_string()))?;
+        bytes.extend_from_slice(&chunk.to_vec());
+    }
+    if bytes.is_empty() { return Ok(None); }
     Ok(Some(bytes))
 }
 

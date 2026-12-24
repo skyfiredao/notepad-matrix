@@ -20,7 +20,7 @@ pub(super) struct Selection {
     pub(super) pointer: Option<Point<Pixels>>,
     pub(super) scroll_pending: bool,
     pub(super) generation: u64,
-    pub(super) geometry: Rc<RefCell<BTreeMap<(usize, usize), Geometry>>>,
+    pub(super) geometry: Rc<RefCell<BTreeMap<(usize, usize, usize), Geometry>>>,
 }
 
 pub(super) struct Geometry {
@@ -97,7 +97,7 @@ impl Selection {
 
     pub(super) fn hit(&self, point: Point<Pixels>, viewport: Bounds<Pixels>) -> Option<Position> {
         let geometry = self.geometry.borrow();
-        let ((row, cell), layout) = geometry.iter()
+        let ((row, cell, offset), layout) = geometry.iter()
             .filter(|(_, layout)| {
                 let bounds = layout.bounds();
                 bounds.size.width > gpui::px(0.) && bounds.size.height > gpui::px(0.)
@@ -116,14 +116,14 @@ impl Selection {
                 a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1))
             })?;
         let byte = match layout.index_for_position(point, true) { Ok(byte) | Err(byte) => byte };
-        Some(Position { row: *row, cell: *cell, byte: byte.min(layout.layout.len()) })
+        Some(Position { row: *row, cell: *cell, byte: *offset + byte.min(layout.layout.len()) })
     }
 
     pub(super) fn exact_hit(&self, point: Point<Pixels>) -> Option<Position> {
-        self.geometry.borrow().iter().find_map(|(&(row, cell), layout)| {
+        self.geometry.borrow().iter().find_map(|(&(row, cell, offset), layout)| {
             if !layout.bounds().contains(&point) { return None; }
             let byte = layout.index_for_position(point, false).ok()?;
-            Some(Position { row, cell, byte })
+            Some(Position { row, cell, byte: offset + byte })
         })
     }
 }
@@ -159,8 +159,9 @@ pub(super) struct Text {
     pub(super) value: gpui::SharedString,
     pub(super) row: usize,
     pub(super) cell: usize,
+    pub(super) offset: usize,
     pub(super) links: Vec<Range<usize>>,
-    pub(super) geometry: Rc<RefCell<BTreeMap<(usize, usize), Geometry>>>,
+    pub(super) geometry: Rc<RefCell<BTreeMap<(usize, usize, usize), Geometry>>>,
 }
 
 impl IntoElement for Text {
@@ -171,7 +172,9 @@ impl IntoElement for Text {
 impl Element for Text {
     type RequestLayoutState = ();
     type PrepaintState = gpui::Hitbox;
-    fn id(&self) -> Option<ElementId> { Some(("markdown-selection-text", self.cell).into()) }
+    fn id(&self) -> Option<ElementId> {
+        Some(("markdown-selection-text", self.cell.wrapping_mul(1_000_003).wrapping_add(self.offset)).into())
+    }
     fn source_location(&self) -> Option<&'static std::panic::Location<'static>> { None }
     fn a11y_role(&self) -> Option<gpui::accesskit::Role> { Some(gpui::accesskit::Role::Label) }
     fn write_a11y_info(&self, node: &mut gpui::accesskit::Node) { node.set_value(self.value.to_string()); }
@@ -180,7 +183,7 @@ impl Element for Text {
     }
     fn prepaint(&mut self, id: Option<&GlobalElementId>, inspector: Option<&gpui::InspectorElementId>, bounds: Bounds<Pixels>, state: &mut (), window: &mut Window, cx: &mut App) -> gpui::Hitbox {
         self.text.prepaint(id, inspector, bounds, state, window, cx);
-        self.geometry.borrow_mut().insert((self.row, self.cell), Geometry {
+        self.geometry.borrow_mut().insert((self.row, self.cell, self.offset), Geometry {
             layout: self.text.layout().clone(),
             align: window.text_style().text_align,
             clip: window.content_mask().bounds,
@@ -188,7 +191,7 @@ impl Element for Text {
         window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal)
     }
     fn paint(&mut self, id: Option<&GlobalElementId>, inspector: Option<&gpui::InspectorElementId>, bounds: Bounds<Pixels>, state: &mut (), hitbox: &mut gpui::Hitbox, window: &mut Window, cx: &mut App) {
-        let pointer = self.geometry.borrow().get(&(self.row, self.cell)).and_then(|geometry| geometry.index_for_position(window.mouse_position(), false).ok());
+        let pointer = self.geometry.borrow().get(&(self.row, self.cell, self.offset)).and_then(|geometry| geometry.index_for_position(window.mouse_position(), false).ok());
         let cursor = if pointer.is_some_and(|byte| self.links.iter().any(|range| range.contains(&byte))) {
             gpui::CursorStyle::PointingHand
         } else { gpui::CursorStyle::IBeam };
@@ -222,7 +225,10 @@ fn inline_html(inline: &PreparedInline, range: Range<usize>, base: Option<&std::
         let link = style.link.as_deref().and_then(|target| match crate::markdown::resolve_destination(target, base) {
             crate::markdown::Destination::External(url) => Some(url),
             crate::markdown::Destination::Fragment(fragment) => Some(format!("#{fragment}")),
-            crate::markdown::Destination::Local(path) => url::Url::from_file_path(path).ok().map(String::from),
+            crate::markdown::Destination::Local(path, fragment) => url::Url::from_file_path(path).ok().map(|mut url| {
+                url.set_fragment(fragment.as_deref());
+                String::from(url)
+            }),
             crate::markdown::Destination::Blocked => None,
         });
         if let Some(link) = &link { html.push_str(&format!("<a href=\"{}\">", escape(link))); }
@@ -266,6 +272,21 @@ pub(super) fn payload(document: &RenderDocument, selection: &Selection, base: Op
     let mut code_open = false;
     let mut emitted = false;
     let mut group_suffix = String::new();
+    let mut list_stack: Vec<(usize, usize, usize, Option<(u64, char)>, bool)> = Vec::new();
+    let close_one_list = |html: &mut String, list_stack: &mut Vec<(usize, usize, usize, Option<(u64, char)>, bool)>| {
+        if let Some((_, opened_quotes, _, ordered, li_open)) = list_stack.pop() {
+            if li_open { html.push_str("</li>"); }
+            html.push_str(if ordered.is_some() { "</ol>" } else { "</ul>" });
+            if opened_quotes > 0 {
+                html.push_str(&"</blockquote>".repeat(opened_quotes));
+            }
+        }
+    };
+    let close_all_lists = |html: &mut String, list_stack: &mut Vec<(usize, usize, usize, Option<(u64, char)>, bool)>| {
+        while !list_stack.is_empty() {
+            close_one_list(html, list_stack);
+        }
+    };
     for (index, row) in document.rows.iter().enumerate().take(end.row.saturating_add(1)).skip(start.row) {
         let table = matches!(row.content, RowContent::Table { .. });
         let code = matches!(row.content, RowContent::Code { .. });
@@ -276,18 +297,74 @@ pub(super) fn payload(document: &RenderDocument, selection: &Selection, base: Op
         let mut row_selected = false;
         match &row.content {
             RowContent::Text { inline, heading } => {
+                let covers_start = start.row < index || (start.row == index && start.byte == 0);
+                let covers_end = index < end.row || end.byte == inline.text.len();
+                let tag = heading.map_or_else(|| "p".to_owned(), |level| format!("h{}", level.clamp(1, 6)));
+                let id_attr = if heading.is_some() {
+                    document
+                        .anchors
+                        .iter()
+                        .find_map(|(anchor, &row_index)| {
+                            (row_index == index).then(|| format!(" id=\"{}\"", escape(anchor)))
+                        })
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
                 if let Some(range) = selection.range(index, 0, inline.text.len()) {
-                    row_plain.push_str(inline.text.get(range.clone())?);
-                    let tag = heading.map_or_else(|| "p".to_owned(), |level| format!("h{}", level.clamp(1, 6)));
-                    row_html = format!("<{tag}>{}</{tag}>", inline_html(inline, range, base));
-                }
-                if (start.row < index || (start.row == index && start.byte == 0))
-                    && (index < end.row || end.byte == inline.text.len()) {
+                    let mut cursor = range.start;
+                    let mut html_body = String::new();
                     for media in &inline.media {
-                        if !row_plain.is_empty() { row_plain.push('\n'); }
+                        let included = (media.offset > range.start
+                            || (media.offset == 0 && covers_start && range.start == 0))
+                            && (media.offset < range.end
+                                || (media.offset == inline.text.len()
+                                    && covers_end
+                                    && range.end == inline.text.len()));
+                        if !included {
+                            continue;
+                        }
+                        let split = media.offset.clamp(cursor, range.end);
+                        if split > cursor {
+                            row_plain.push_str(inline.text.get(cursor..split)?);
+                            html_body.push_str(&inline_html(inline, cursor..split, base));
+                            cursor = split;
+                        }
+                        if !row_plain.is_empty() && !row_plain.ends_with(['\n', ' ']) {
+                            row_plain.push('\n');
+                        }
                         row_plain.push_str(&media.alt);
-                        row_html.push_str(&format!("<p>{}</p>", escape(&media.alt)));
+                        if split < range.end
+                            && !inline.text[split..range.end].starts_with(['\n', ' '])
+                        {
+                            row_plain.push('\n');
+                        }
+                        if !html_body.is_empty() {
+                            html_body.push_str("<br>");
+                        }
+                        html_body.push_str(&escape(&media.alt));
+                        if split < range.end {
+                            html_body.push_str("<br>");
+                        }
                     }
+                    if cursor < range.end {
+                        row_plain.push_str(inline.text.get(cursor..range.end)?);
+                        html_body.push_str(&inline_html(inline, cursor..range.end, base));
+                    }
+                    row_html = format!("<{tag}{id_attr}>{html_body}</{tag}>");
+                } else if inline.text.is_empty() && !inline.media.is_empty() {
+                    if covers_start && covers_end {
+                        for media in &inline.media {
+                            if !row_plain.is_empty() { row_plain.push('\n'); }
+                            row_plain.push_str(&media.alt);
+                            row_html.push_str(&format!("<p>{}</p>", escape(&media.alt)));
+                        }
+                    }
+                } else if inline.text.is_empty()
+                    && row.marker.is_some()
+                    && selection.covers_empty(index, 0)
+                {
+                    row_selected = true;
                 }
             }
             RowContent::Code { body, range, first, .. } => {
@@ -298,9 +375,76 @@ pub(super) fn payload(document: &RenderDocument, selection: &Selection, base: Op
                     if code_open && *first { html.push_str("</code></pre>"); html.push_str(&std::mem::take(&mut group_suffix)); code_open = false; }
                     let continuing = code_open;
                     if !code_open {
-                        let (prefix, suffix) = block_tags(row);
-                        html.push_str(&prefix);
-                        group_suffix = suffix;
+                        if let Some(marker) = &row.marker {
+                            let delim = marker.chars().last().unwrap_or('.');
+                            let ordered = marker.trim_end_matches(['.', ')']).parse::<u64>().ok().map(|n| (n, delim));
+                            while let Some(&(q, _, d, _, _)) = list_stack.last() {
+                                if row.quote_depth < q || d > row.list_depth {
+                                    close_one_list(&mut html, &mut list_stack);
+                                } else {
+                                    break;
+                                }
+                            }
+                            let inner_quotes = list_stack
+                                .last()
+                                .map_or(0, |&(q, _, _, _, _)| row.quote_depth.saturating_sub(q));
+                            let continues = match (list_stack.last(), ordered) {
+                                (Some((q, _, d, Some((expected, prev_delim)), _)), Some((num, curr_delim))) => {
+                                    *q <= row.quote_depth && *d == row.list_depth && *prev_delim == curr_delim && num == *expected
+                                }
+                                (Some((q, _, d, None, _)), None) => *q <= row.quote_depth && *d == row.list_depth,
+                                _ => false,
+                            };
+                            if continues {
+                                if let Some((_, _, _, ord, li_open)) = list_stack.last_mut() {
+                                    if *li_open { html.push_str("</li>"); }
+                                    html.push_str("<li>");
+                                    *li_open = true;
+                                    if let Some((expected, _)) = ord {
+                                        *expected = expected.saturating_add(1);
+                                    }
+                                }
+                                html.push_str(&"<blockquote>".repeat(inner_quotes));
+                                group_suffix = "</blockquote>".repeat(inner_quotes);
+                            } else {
+                                if list_stack.last().is_some_and(|&(_, _, d, _, _)| d == row.list_depth) {
+                                    close_one_list(&mut html, &mut list_stack);
+                                }
+                                let parent_quotes = list_stack.last().map_or(0, |&(q, _, _, _, _)| q);
+                                let opened_quotes = row.quote_depth.saturating_sub(parent_quotes);
+                                if opened_quotes > 0 {
+                                    html.push_str(&"<blockquote>".repeat(opened_quotes));
+                                }
+                                if let Some((number, curr_delim)) = ordered {
+                                    html.push_str(&format!("<ol start=\"{number}\"><li>"));
+                                    list_stack.push((row.quote_depth, opened_quotes, row.list_depth, Some((number.saturating_add(1), curr_delim)), true));
+                                } else {
+                                    html.push_str("<ul><li>");
+                                    list_stack.push((row.quote_depth, opened_quotes, row.list_depth, None, true));
+                                }
+                                group_suffix.clear();
+                            }
+                        } else {
+                            while let Some(&(q, _, d, _, _)) = list_stack.last() {
+                                if row.quote_depth < q || d > row.list_depth {
+                                    close_one_list(&mut html, &mut list_stack);
+                                } else {
+                                    break;
+                                }
+                            }
+                            if let Some(&(q, _, d, _, li_open)) = list_stack.last()
+                                && li_open && row.quote_depth >= q && d == row.list_depth && row.list_depth > 0
+                            {
+                                let inner_quotes = row.quote_depth.saturating_sub(q);
+                                html.push_str(&"<blockquote>".repeat(inner_quotes));
+                                group_suffix = "</blockquote>".repeat(inner_quotes);
+                            } else {
+                                close_all_lists(&mut html, &mut list_stack);
+                                let (prefix, suffix) = block_tags(row);
+                                html.push_str(&prefix);
+                                group_suffix = suffix;
+                            }
+                        }
                         html.push_str("<pre><code>"); code_open = true;
                     }
                     row_html = escape(&row_plain);
@@ -320,15 +464,42 @@ pub(super) fn payload(document: &RenderDocument, selection: &Selection, base: Op
                     if let Some(range) = selection.range(index, cell, inline.text.len()).or_else(|| (inline.text.is_empty() && selection.covers_empty(index, cell)).then_some(0..0)) {
                         if cell_emitted { row_plain.push('\t'); }
                         cell_emitted = true;
-                        let mut cell_plain = inline.text.get(range.clone())?.to_owned();
-                        let mut cell_html = inline_html(inline, range.clone(), base);
-                        if range.start == 0 && range.end == inline.text.len() {
-                            for media in &inline.media {
-                                if !cell_plain.is_empty() { cell_plain.push('\n'); }
-                                cell_plain.push_str(&media.alt);
-                                if !cell_html.is_empty() { cell_html.push_str("<br>"); }
-                                cell_html.push_str(&escape(&media.alt));
+                        let mut cell_plain = String::new();
+                        let mut cell_html = String::new();
+                        let mut cursor = range.start;
+                        let cell_full = range.start == 0 && range.end == inline.text.len();
+                        for media in &inline.media {
+                            let included = (media.offset > range.start || (media.offset == 0 && cell_full))
+                                && (media.offset < range.end || (media.offset == inline.text.len() && cell_full));
+                            if !included {
+                                continue;
                             }
+                            let split = media.offset.clamp(cursor, range.end);
+                            if split > cursor {
+                                cell_plain.push_str(inline.text.get(cursor..split)?);
+                                cell_html.push_str(&inline_html(inline, cursor..split, base));
+                                cursor = split;
+                            }
+                            if !cell_plain.is_empty() && !cell_plain.ends_with(['\n', ' ']) {
+                                cell_plain.push('\n');
+                            }
+                            cell_plain.push_str(&media.alt);
+                            if split < range.end
+                                && !inline.text[split..range.end].starts_with(['\n', ' '])
+                            {
+                                cell_plain.push('\n');
+                            }
+                            if !cell_html.is_empty() {
+                                cell_html.push_str("<br>");
+                            }
+                            cell_html.push_str(&escape(&media.alt));
+                            if split < range.end {
+                                cell_html.push_str("<br>");
+                            }
+                        }
+                        if cursor < range.end {
+                            cell_plain.push_str(inline.text.get(cursor..range.end)?);
+                            cell_html.push_str(&inline_html(inline, cursor..range.end, base));
                         }
                         row_plain.push_str(&cell_plain);
                         let alignment = match alignments.get(cell) {
@@ -344,16 +515,91 @@ pub(super) fn payload(document: &RenderDocument, selection: &Selection, base: Op
                 if !row_html.is_empty() {
                     if !table_open || *heading {
                         if table_open { html.push_str("</table>"); html.push_str(&std::mem::take(&mut group_suffix)); }
-                        let (prefix, suffix) = block_tags(row);
-                        html.push_str(&prefix);
-                        group_suffix = suffix;
+                        if let Some(marker) = &row.marker {
+                            let delim = marker.chars().last().unwrap_or('.');
+                            let ordered = marker.trim_end_matches(['.', ')']).parse::<u64>().ok().map(|n| (n, delim));
+                            while let Some(&(q, _, d, _, _)) = list_stack.last() {
+                                if row.quote_depth < q || d > row.list_depth {
+                                    close_one_list(&mut html, &mut list_stack);
+                                } else {
+                                    break;
+                                }
+                            }
+                            let inner_quotes = list_stack
+                                .last()
+                                .map_or(0, |&(q, _, _, _, _)| row.quote_depth.saturating_sub(q));
+                            let continues = match (list_stack.last(), ordered) {
+                                (Some((q, _, d, Some((expected, prev_delim)), _)), Some((num, curr_delim))) => {
+                                    *q <= row.quote_depth && *d == row.list_depth && *prev_delim == curr_delim && num == *expected
+                                }
+                                (Some((q, _, d, None, _)), None) => *q <= row.quote_depth && *d == row.list_depth,
+                                _ => false,
+                            };
+                            if continues {
+                                if let Some((_, _, _, ord, li_open)) = list_stack.last_mut() {
+                                    if *li_open { html.push_str("</li>"); }
+                                    html.push_str("<li>");
+                                    *li_open = true;
+                                    if let Some((expected, _)) = ord {
+                                        *expected = expected.saturating_add(1);
+                                    }
+                                }
+                                html.push_str(&"<blockquote>".repeat(inner_quotes));
+                                group_suffix = "</blockquote>".repeat(inner_quotes);
+                            } else {
+                                if list_stack.last().is_some_and(|&(_, _, d, _, _)| d == row.list_depth) {
+                                    close_one_list(&mut html, &mut list_stack);
+                                }
+                                let parent_quotes = list_stack.last().map_or(0, |&(q, _, _, _, _)| q);
+                                let opened_quotes = row.quote_depth.saturating_sub(parent_quotes);
+                                if opened_quotes > 0 {
+                                    html.push_str(&"<blockquote>".repeat(opened_quotes));
+                                }
+                                if let Some((number, curr_delim)) = ordered {
+                                    html.push_str(&format!("<ol start=\"{number}\"><li>"));
+                                    list_stack.push((row.quote_depth, opened_quotes, row.list_depth, Some((number.saturating_add(1), curr_delim)), true));
+                                } else {
+                                    html.push_str("<ul><li>");
+                                    list_stack.push((row.quote_depth, opened_quotes, row.list_depth, None, true));
+                                }
+                                group_suffix.clear();
+                            }
+                        } else {
+                            while let Some(&(q, _, d, _, _)) = list_stack.last() {
+                                if row.quote_depth < q || d > row.list_depth {
+                                    close_one_list(&mut html, &mut list_stack);
+                                } else {
+                                    break;
+                                }
+                            }
+                            if let Some(&(q, _, d, _, li_open)) = list_stack.last()
+                                && li_open && row.quote_depth >= q && d == row.list_depth && row.list_depth > 0
+                            {
+                                let inner_quotes = row.quote_depth.saturating_sub(q);
+                                html.push_str(&"<blockquote>".repeat(inner_quotes));
+                                group_suffix = "</blockquote>".repeat(inner_quotes);
+                            } else {
+                                close_all_lists(&mut html, &mut list_stack);
+                                let (prefix, suffix) = block_tags(row);
+                                html.push_str(&prefix);
+                                group_suffix = suffix;
+                            }
+                        }
                         html.push_str("<table>");
                         table_open = true;
                     }
                     row_html = format!("<tr>{row_html}</tr>");
                 }
             }
-            RowContent::Rule => {}
+            RowContent::Rule => {
+                if (start.row < index && index < end.row)
+                    || (start.row == index && start.byte == 0)
+                    || (end.row == index && end.byte > 0)
+                {
+                    row_plain.push_str("---");
+                    row_html.push_str("<hr>");
+                }
+            }
         }
         if row_html.is_empty() && row_plain.is_empty() && !row_selected { continue; }
         if emitted { plain.push('\n'); }
@@ -365,8 +611,76 @@ pub(super) fn payload(document: &RenderDocument, selection: &Selection, base: Op
             }
         }
         if !table && !code {
-            let (prefix, suffix) = block_tags(row);
-            row_html = format!("{prefix}{row_html}{suffix}");
+            if let Some(marker) = &row.marker {
+                let delim = marker.chars().last().unwrap_or('.');
+                let ordered = marker.trim_end_matches(['.', ')']).parse::<u64>().ok().map(|n| (n, delim));
+                while let Some(&(q, _, d, _, _)) = list_stack.last() {
+                    if row.quote_depth < q || d > row.list_depth {
+                        close_one_list(&mut html, &mut list_stack);
+                    } else {
+                        break;
+                    }
+                }
+                let inner_quotes = list_stack
+                    .last()
+                    .map_or(0, |&(q, _, _, _, _)| row.quote_depth.saturating_sub(q));
+                let continues = match (list_stack.last(), ordered) {
+                    (Some((q, _, d, Some((expected, prev_delim)), _)), Some((num, curr_delim))) => {
+                        *q <= row.quote_depth && *d == row.list_depth && *prev_delim == curr_delim && num == *expected
+                    }
+                    (Some((q, _, d, None, _)), None) => *q <= row.quote_depth && *d == row.list_depth,
+                    _ => false,
+                };
+                if continues {
+                    if let Some((_, _, _, ord, li_open)) = list_stack.last_mut() {
+                        if *li_open { html.push_str("</li>"); }
+                        html.push_str("<li>");
+                        *li_open = true;
+                        if let Some((expected, _)) = ord {
+                            *expected = expected.saturating_add(1);
+                        }
+                    }
+                    if inner_quotes > 0 {
+                        row_html = format!("{}{row_html}{}", "<blockquote>".repeat(inner_quotes), "</blockquote>".repeat(inner_quotes));
+                    }
+                } else {
+                    if list_stack.last().is_some_and(|&(_, _, d, _, _)| d == row.list_depth) {
+                        close_one_list(&mut html, &mut list_stack);
+                    }
+                    let parent_quotes = list_stack.last().map_or(0, |&(q, _, _, _, _)| q);
+                    let opened_quotes = row.quote_depth.saturating_sub(parent_quotes);
+                    if opened_quotes > 0 {
+                        html.push_str(&"<blockquote>".repeat(opened_quotes));
+                    }
+                    if let Some((number, curr_delim)) = ordered {
+                        html.push_str(&format!("<ol start=\"{number}\"><li>"));
+                        list_stack.push((row.quote_depth, opened_quotes, row.list_depth, Some((number.saturating_add(1), curr_delim)), true));
+                    } else {
+                        html.push_str("<ul><li>");
+                        list_stack.push((row.quote_depth, opened_quotes, row.list_depth, None, true));
+                    }
+                }
+            } else {
+                while let Some(&(q, _, d, _, _)) = list_stack.last() {
+                    if row.quote_depth < q || d > row.list_depth {
+                        close_one_list(&mut html, &mut list_stack);
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(&(q, _, d, _, li_open)) = list_stack.last()
+                    && li_open && row.quote_depth >= q && d == row.list_depth && row.list_depth > 0
+                {
+                    let inner_quotes = row.quote_depth.saturating_sub(q);
+                    if inner_quotes > 0 {
+                        row_html = format!("{}{row_html}{}", "<blockquote>".repeat(inner_quotes), "</blockquote>".repeat(inner_quotes));
+                    }
+                } else {
+                    close_all_lists(&mut html, &mut list_stack);
+                    let (prefix, suffix) = block_tags(row);
+                    row_html = format!("{prefix}{row_html}{suffix}");
+                }
+            }
         }
         plain.push_str(&row_plain);
         html.push_str(&row_html);
@@ -374,6 +688,7 @@ pub(super) fn payload(document: &RenderDocument, selection: &Selection, base: Op
     if table_open { html.push_str("</table>"); }
     if code_open { html.push_str("</code></pre>"); }
     html.push_str(&group_suffix);
+    close_all_lists(&mut html, &mut list_stack);
     html.push_str("</body></html>");
     (!plain.is_empty()).then_some((plain, html))
 }

@@ -45,18 +45,13 @@ pub fn selection_digest(text: &str, algorithm: HashAlgorithm) -> Option<String> 
     if text.is_empty() {
         return None;
     }
-    let bytes = text.split('\0').next().unwrap_or_default().as_bytes();
-    Some(digest_bytes(bytes, algorithm))
+    Some(digest_bytes(text.as_bytes(), algorithm))
 }
 
 pub fn selection_buffer_digest(bytes: &crate::byte_buffer::ByteBuffer, algorithm: HashAlgorithm) -> Option<String> {
     if bytes.is_empty() { return None; }
     let mut hash = StreamDigest::new(algorithm);
     for chunk in bytes.chunks() {
-        if let Some(end) = chunk.iter().position(|byte| *byte == 0) {
-            hash.update(&chunk[..end]);
-            break;
-        }
         hash.update(chunk);
     }
     Some(hash.finish())
@@ -125,6 +120,7 @@ fn file_digest(path: &Path, algorithm: HashAlgorithm, cancelled: &AtomicBool) ->
     let mut file = std::fs::File::open(path)?;
     if !file.metadata()?.is_file() { return Err(io::Error::other("不是普通文件")); }
     let mut hash = StreamDigest::new(algorithm);
+    let before = file.metadata()?;
     let mut buffer = [0u8; 64 * 1024];
     loop {
         if cancelled.load(Ordering::Relaxed) {
@@ -136,6 +132,23 @@ fn file_digest(path: &Path, algorithm: HashAlgorithm, cancelled: &AtomicBool) ->
         };
         if count == 0 { break; }
         hash.update(&buffer[..count]);
+    }
+    let after = file.metadata()?;
+    let current = std::fs::metadata(path)?;
+    #[cfg(unix)]
+    let replaced = {
+        use std::os::unix::fs::MetadataExt;
+        before.dev() != current.dev() || before.ino() != current.ino()
+    };
+    #[cfg(not(unix))]
+    let replaced = false;
+    if replaced
+        || before.len() != after.len()
+        || before.modified().ok() != after.modified().ok()
+        || before.len() != current.len()
+        || before.modified().ok() != current.modified().ok()
+    {
+        return Err(io::Error::other("文件在计算摘要期间被修改或替换"));
     }
     Ok(hash.finish())
 }

@@ -346,6 +346,7 @@ struct MatrixWindow {
     document_switcher: bool,
     backup_failure: document_session_surface::BackupFailureState,
     mru_focus: FocusHandle,
+    mru_scroll: gpui::ScrollHandle,
     document_list_visible: bool,
     document_map: document_map_surface::DocumentMapState,
     folder: folder_surface::FolderState,
@@ -629,6 +630,7 @@ impl MatrixWindow {
             document_switcher: true,
             backup_failure: document_session_surface::BackupFailureState::new(cx),
             mru_focus: cx.focus_handle(),
+            mru_scroll: gpui::ScrollHandle::new(),
             document_list_visible: false,
             document_map: Default::default(),
             folder: folder_surface::FolderState::new(cx),
@@ -2104,7 +2106,7 @@ impl MatrixWindow {
                                     .min_h(px(0.))
                                     .w_full()
                                     .children(panels_left)
-                                    .child(editor)
+                                    .child(div().flex_1().min_w(px(120.)).min_h(px(80.)).flex().flex_col().child(editor))
                                     .children(docked_udl)
                                     .children(panels_right),
                             )
@@ -2236,6 +2238,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             recovery_options.remember_last_session = false;
             recovery_options.enabled = false;
         }
+        let mut preloaded_udl = Some(crate::udl_registry::UdlRegistry::load(&ConfigStore::under_home(&home)));
         let recovered = if recovery_options.remember_last_session {
             crate::recovery::RecoveryManager::open_with_options(&home, recovery_options).map(Some)
         } else {
@@ -2434,6 +2437,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     view.refresh_terminal_menu(cx);
                     view.preferences.files.launch_no_session = launch.no_session;
                     view.initialize_localization(&mut settings, cx);
+                    if let Some(Ok(registry)) = preloaded_udl.take() {
+                        view.install_preloaded_udl_registry(registry, cx);
+                    }
                     view.refresh_udl_registry(cx);
                     view.preferences.settings = settings.clone();
                     view.language_menu_compact = settings["langsExcluded"]["langMenuCompact"].as_bool().unwrap_or(true);

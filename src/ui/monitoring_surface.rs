@@ -12,6 +12,16 @@ pub(super) struct MonitoringState {
 impl MatrixWindow {
     pub(super) fn configure_file_detection(&mut self, settings: &serde_json::Value, window: &mut Window, cx: &mut Context<Self>) -> io::Result<()> {
         let options = crate::monitoring::AutoDetectionOptions::from_settings(settings)?;
+        if self.monitoring.automatic.options() != options {
+            for change in self.preferences.files.auto_changes.drain(..) {
+                let id = match change {
+                    crate::monitoring::AutoChange::Modified(id)
+                    | crate::monitoring::AutoChange::Deleted(id)
+                    | crate::monitoring::AutoChange::ReadOnly(id, _) => id,
+                };
+                self.monitoring.automatic.forget(id);
+            }
+        }
         self.monitoring.automatic.configure(options);
         if options.mode != 0 || !self.monitoring.core.is_empty() { self.ensure_monitoring_timer(window,cx); }
         Ok(())
@@ -216,15 +226,16 @@ impl MatrixWindow {
                 let Some(buffer) = self.workspace.buffers().iter().find(|buffer| buffer.id() == id) else { return; };
                 let Some(file) = &buffer.disk_file else { return; };
                 let path = file.path().to_owned();
-                let codepage = buffer.byte_code_page();
+                let codepage = file.byte_code_page();
+                let requested_unicode = file.explicit_unicode_format();
                 if self.monitoring.automatic.options().update_silently && !buffer.is_modified() {
                     self.file_busy = true;
                     let executor = cx.background_executor().clone();
                     cx.spawn_in(window,async move |view,cx| {
-                        let loaded = executor.spawn(async move { crate::files::DiskFile::load_with_code_page(&path,codepage) }).await;
+                        let loaded = executor.spawn(async move { crate::files::DiskFile::load_selected_encoding_with_format(&path, requested_unicode, codepage) }).await;
                         if let Err(error) = view.update_in(cx,|view,window,cx| {
                             view.file_busy = false;
-                            let result = loaded.and_then(|(file,text)| view.workspace.reload_buffer(id,file,&text,crate::workspace::CloseDisposition::IfUnmodified).map_err(|error| io::Error::other(error.to_string())));
+                            let result = loaded.and_then(|(file,bytes)| view.workspace.reload_buffer_bytes(id,file,bytes,crate::workspace::CloseDisposition::IfUnmodified).map_err(|error| io::Error::other(error.to_string())));
                             match result {
                                 Ok(()) => {
                                     if view.workspace.active().id() == id {
@@ -236,7 +247,10 @@ impl MatrixWindow {
                                     }
                                     view.synchronize_recovery(cx);
                                 }
-                                Err(error) => view.notify_editor_error(format!("自动更新文件失败: {error}"),cx),
+                                Err(error) => {
+                                    view.monitoring.automatic.mark_reload_failed(id);
+                                    view.notify_editor_error(format!("自动更新文件失败: {error}"),cx);
+                                }
                             }
                             cx.notify();
                         }) { eprintln!("automatic reload window unavailable: {error}"); }
@@ -245,7 +259,7 @@ impl MatrixWindow {
                     let previous = file.original_modified();
                     if self.activate_buffer(id,window,cx) {
                         self.preferences.files.auto_reload_follow = Some((id,previous));
-                        self.request_reload(window,cx);
+                        self.request_external_reload(window,cx);
                     }
                 }
             }

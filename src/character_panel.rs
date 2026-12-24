@@ -110,15 +110,19 @@ impl Table {
 
     pub fn insertion(&self, value: u8, column: usize) -> Option<String> {
         let row = self.row(value);
-        if column == 2 {
+        let text = if column == 2 {
             Some(row.character)
         } else {
             row.cells.get(column).cloned()
-        }
+        };
+        text.filter(|value| !value.is_empty())
     }
 }
 
 pub fn insert(editor: &mut EditorSession, text: &str) -> Result<(), EditError> {
+    if text.is_empty() {
+        return Ok(());
+    }
     editor.insert_text("")?;
     let caret = editor.selection().head;
     editor.select(Selection {

@@ -358,6 +358,8 @@ impl MatrixWindow {
             crate::input::configure_word_characters("");
         } else if let Some(characters) = settings["wordCharList"]["charsAdded"].as_str().filter(|characters| !characters.bytes().take_while(|byte| *byte != 0).all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')) {
             crate::input::configure_word_characters(characters);
+        } else {
+            crate::input::configure_word_characters("");
         }
         let buffers: Vec<_> = self.workspace.buffers().iter().map(|buffer| (buffer.id(), buffer.language())).collect();
         for (id, language) in buffers {

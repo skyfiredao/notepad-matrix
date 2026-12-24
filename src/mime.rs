@@ -83,10 +83,14 @@ pub fn decode_base64(input: &[u8]) -> Vec<u8> {
 }
 
 pub fn transform(text: &str, operation: MimeOperation) -> Result<String, MimeError> {
+    transform_bytes(text.as_bytes(), operation)
+}
+
+pub fn transform_bytes(input: &[u8], operation: MimeOperation) -> Result<String, MimeError> {
     match operation {
-        MimeOperation::Base64Encode => Ok(encode(text.as_bytes(), false)),
-        MimeOperation::Base64EncodePadded => Ok(encode(text.as_bytes(), true)),
-        MimeOperation::Base64Decode => String::from_utf8(decode_base64(text.as_bytes()))
+        MimeOperation::Base64Encode => Ok(encode(input, false)),
+        MimeOperation::Base64EncodePadded => Ok(encode(input, true)),
+        MimeOperation::Base64Decode => String::from_utf8(decode_base64(input))
             .map_err(|_| MimeError::UnsupportedBinaryOutput),
     }
 }

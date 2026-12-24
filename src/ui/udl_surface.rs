@@ -71,6 +71,9 @@ pub(super) struct UdlState {
     load_attempted: bool,
     busy: bool,
     pending_save: bool,
+    pending_import_prompt: bool,
+    pending_import_ids: Vec<u64>,
+    pending_import_revisions: Option<(u64, u64)>,
     jobs: VecDeque<IoJob>,
     task: Option<gpui::Task<()>>,
     prompt_task: Option<gpui::Task<()>>,
@@ -86,6 +89,7 @@ pub(super) struct UdlState {
     close_requested: bool,
     close_resume_queued: bool,
     close_failed_revision: Option<u64>,
+    save_conflict: bool,
 }
 impl UdlState {
     pub(super) fn new(cx: &mut Context<MatrixWindow>) -> Self {
@@ -113,6 +117,9 @@ impl UdlState {
             load_attempted: false,
             busy: false,
             pending_save: false,
+            pending_import_prompt: false,
+            pending_import_ids: Vec::new(),
+            pending_import_revisions: None,
             jobs: VecDeque::new(),
             task: None,
             prompt_task: None,
@@ -128,6 +135,7 @@ impl UdlState {
             close_requested: false,
             close_resume_queued: false,
             close_failed_revision: None,
+            save_conflict: false,
         }
     }
 }
@@ -140,6 +148,22 @@ impl MatrixWindow {
                 .replace("$ERROR$", error.to_string()));
             self.notify_udl_error(cx);
         }
+    }
+
+    pub(super) fn install_preloaded_udl_registry(&mut self, registry: UdlRegistry, _cx: &mut Context<Self>) {
+        self.udl.root = self.settings_store.as_ref().map(|store| store.root().to_path_buf());
+        self.udl.registry = registry;
+        self.udl.ready = true;
+        self.udl.load_attempted = true;
+        self.udl.needs_style_invalidation = true;
+        let languages = self
+            .udl
+            .registry
+            .named()
+            .map(|(id, d)| (id, d.name.clone()))
+            .collect::<Vec<_>>();
+        self.menu_bar.set_user_languages(languages.clone());
+        self.udl.menu_languages = Some(languages);
     }
 
     pub(super) fn refresh_udl_registry(&mut self, cx: &mut Context<Self>) {
@@ -163,6 +187,7 @@ impl MatrixWindow {
             self.udl.source_fields.clear();
             self.udl.error = None;
             self.udl.close_failed_revision = None;
+            self.udl.save_conflict = false;
         }
         if self.udl.root.is_none() {
             self.udl.ready = true;
@@ -226,7 +251,6 @@ impl MatrixWindow {
         if self.udl.ready
             && self.udl.root.is_some()
             && self.udl.registry.has_unsaved_changes()
-            && self.udl.close_failed_revision != Some(self.udl.registry.revision())
         {
             self.udl.pending_save = true;
         }
@@ -367,37 +391,135 @@ impl MatrixWindow {
                 }
                 match result {
                     Ok(IoOutcome::Loaded(registry)) => {
-                        view.udl.registry = registry;
+                        let previous_registry = std::mem::replace(&mut view.udl.registry, registry);
+                        if view.udl.selected != 0 {
+                            let target_name = previous_registry
+                                .definition(view.udl.selected)
+                                .map(|definition| definition.name.to_lowercase());
+                            view.udl.selected = target_name
+                                .and_then(|name| {
+                                    view.udl
+                                        .registry
+                                        .named()
+                                        .find(|(_, definition)| definition.name.to_lowercase() == name)
+                                        .map(|(id, _)| id)
+                                })
+                                .unwrap_or(0);
+                        }
+                        for buffer in view.workspace.buffers_mut() {
+                            if let crate::syntax::Language::UserDefined(old_id) = buffer.language()
+                                && old_id != 0
+                            {
+                                let expected_name = buffer
+                                    .udl_name()
+                                    .map(|name| name.to_lowercase())
+                                    .or_else(|| {
+                                        previous_registry
+                                            .definition(old_id)
+                                            .map(|definition| definition.name.to_lowercase())
+                                    });
+                                if let Some(name) = expected_name {
+                                    let remapped = view
+                                        .udl
+                                        .registry
+                                        .named()
+                                        .find(|(_, definition)| definition.name.to_lowercase() == name)
+                                        .map(|(id, _)| id);
+                                    match remapped {
+                                        Some(new_id) if new_id != old_id => {
+                                            if buffer.language_is_explicit() {
+                                                buffer.set_language(crate::syntax::Language::UserDefined(new_id));
+                                            } else {
+                                                buffer.set_detected_language(crate::syntax::Language::UserDefined(new_id));
+                                            }
+                                        }
+                                        None if view.udl.registry.definition(old_id).is_some() => {
+                                            if buffer.language_is_explicit() {
+                                                buffer.set_language(crate::syntax::Language::NormalText);
+                                            } else {
+                                                buffer.set_detected_language(crate::syntax::Language::NormalText);
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                        view.workspace.synchronize_udl_names(
+                            view.udl
+                                .registry
+                                .named()
+                                .map(|(id, definition)| (id, definition.name.clone())),
+                        );
                         view.udl.needs_style_invalidation = true;
                         view.udl.ready = true;
+                        view.udl.save_conflict = false;
                         view.udl.source_fields.clear();
                         view.udl.error = None;
+                        view.refresh_udl_registry(cx);
                     }
-                    Ok(IoOutcome::Imported(value)) => match view.udl.registry.import_json(&value) {
-                        Ok(_) => {
-                            view.udl.pending_save = true;
-                            view.udl.error = None;
-                            view.prompt_udl_file_result(false, true, None, cx);
+                    Ok(IoOutcome::Imported(value)) => {
+                        let before_rev = view.udl.registry.revision();
+                        match view.udl.registry.import_json(&value) {
+                            Ok(ids) => {
+                                let after_rev = view.udl.registry.revision();
+                                view.udl.pending_import_ids.extend(ids);
+                                view.udl.pending_import_revisions = Some((before_rev, after_rev));
+                                view.udl.pending_save = true;
+                                view.udl.pending_import_prompt = true;
+                                view.udl.error = None;
+                            }
+                            Err(error) => {
+                                view.udl.error = Some(Text::resource("matrix-udl-import-rejected", "Import rejected: $ERROR$").replace("$ERROR$", error.to_string()));
+                                view.notify_udl_error(cx);
+                                view.prompt_udl_file_result(false, false, Some(error.to_string()), cx);
+                            }
                         }
-                        Err(error) => {
-                            view.udl.error = Some(Text::resource("matrix-udl-import-rejected", "Import rejected: $ERROR$").replace("$ERROR$", error.to_string()));
-                            view.notify_udl_error(cx);
-                            view.prompt_udl_file_result(false, false, Some(error.to_string()), cx);
-                        }
-                    },
+                    }
                     Ok(IoOutcome::Saved(receipt)) => {
                         match view.udl.registry.acknowledge_save(&receipt) {
                             Ok(()) => {
+                                view.udl.pending_import_ids.clear();
+                                view.udl.pending_import_revisions = None;
                                 if let Some(previous) = view.udl.error_notice_source.take() {
                                     view.clear_editor_error_source(&previous);
                                 }
                                 view.udl.error = None;
+                                view.udl.save_conflict = false;
                                 view.udl.message = Some(Text::resource("matrix-udl-definitions-saved", "Definitions saved"));
+                                if std::mem::take(&mut view.udl.pending_import_prompt) {
+                                    view.prompt_udl_file_result(false, true, None, cx);
+                                }
                             }
                             Err(error) => {
                                 save_failed = true;
+                                if error.kind() == io::ErrorKind::AlreadyExists {
+                                    view.udl.save_conflict = true;
+                                }
+                                let imported = std::mem::take(&mut view.udl.pending_import_ids);
+                                let revisions = view.udl.pending_import_revisions.take();
+                                if !imported.is_empty() {
+                                    if let Some((before_rev, after_rev)) = revisions {
+                                        view.udl.registry.rollback_imported(&imported, after_rev, before_rev);
+                                    } else {
+                                        for id in &imported { let _ = view.udl.registry.remove(*id); }
+                                    }
+                                    if imported.contains(&view.udl.selected) {
+                                        view.udl.selected = 0;
+                                    }
+                                    view.udl.needs_style_invalidation = true;
+                                    view.udl.menu_languages = None;
+                                    view.udl.source_fields.clear();
+                                    view.workspace.synchronize_udl_names(view.udl.registry.named().map(|(id, d)| (id, d.name.clone())));
+                                    let languages = view.udl.registry.named().map(|(id, d)| (id, d.name.clone())).collect::<Vec<_>>();
+                                    view.menu_bar.set_user_languages(languages.clone());
+                                    view.udl.menu_languages = Some(languages);
+                                }
                                 view.udl.error = Some(Text::resource("matrix-udl-error", "User-defined language error: $ERROR$").replace("$ERROR$", error.to_string()));
                                 view.notify_udl_error(cx);
+                                if std::mem::take(&mut view.udl.pending_import_prompt) {
+                                    view.prompt_udl_file_result(false, false, Some(error.to_string()), cx);
+                                }
                             }
                         }
                     }
@@ -406,17 +528,44 @@ impl MatrixWindow {
                     }
                     Err(error) => {
                         save_failed = saving;
+                        if save_failed {
+                            if error.kind() == io::ErrorKind::AlreadyExists {
+                                view.udl.save_conflict = true;
+                            }
+                            let imported = std::mem::take(&mut view.udl.pending_import_ids);
+                            let revisions = view.udl.pending_import_revisions.take();
+                            if !imported.is_empty() {
+                                if let Some((before_rev, after_rev)) = revisions {
+                                    view.udl.registry.rollback_imported(&imported, after_rev, before_rev);
+                                } else {
+                                    for id in &imported { let _ = view.udl.registry.remove(*id); }
+                                }
+                                if imported.contains(&view.udl.selected) {
+                                    view.udl.selected = 0;
+                                }
+                                view.udl.needs_style_invalidation = true;
+                                view.udl.menu_languages = None;
+                                view.udl.source_fields.clear();
+                                view.workspace.synchronize_udl_names(view.udl.registry.named().map(|(id, d)| (id, d.name.clone())));
+                                let languages = view.udl.registry.named().map(|(id, d)| (id, d.name.clone())).collect::<Vec<_>>();
+                                view.menu_bar.set_user_languages(languages.clone());
+                                view.udl.menu_languages = Some(languages);
+                            }
+                        }
                         view.udl.error = Some(Text::resource("matrix-udl-file-failed", "UDL file operation failed: $ERROR$").replace("$ERROR$", error.to_string()));
                         view.notify_udl_error(cx);
                         if let Some(export) = file_export {
                             view.prompt_udl_file_result(export, false, Some(error.to_string()), cx);
+                        } else if save_failed && std::mem::take(&mut view.udl.pending_import_prompt) {
+                            view.prompt_udl_file_result(false, false, Some(error.to_string()), cx);
                         }
                     }
                 }
                 if view.udl.close_requested && save_failed {
+                    view.udl.close_requested = false;
                     view.udl.close_failed_revision = Some(view.udl.registry.revision());
-                    view.udl.pending_save = false;
                     view.udl.jobs.retain(|job| !matches!(job, IoJob::Save(_)));
+                    view.cancel_native_quit();
                     if let Some(error) = &view.udl.error {
                         eprintln!("UDL exit save failed; existing udl.json was preserved: {}", error.render(&view.native_locale()));
                     }
@@ -495,6 +644,25 @@ impl MatrixWindow {
             self.dismiss_floating(floating_windows::DialogKind::Udl, window, cx);
             return;
         }
+        let mut ask_conflict_reload = false;
+        if self.udl.save_conflict && self.udl.root.is_some() && !self.udl.busy {
+            if self.udl.ready && self.udl.registry.has_unsaved_changes() {
+                ask_conflict_reload = !self.udl.prompting;
+            } else {
+                self.udl.ready = false;
+                self.udl.load_attempted = false;
+                self.udl.pending_save = false;
+                self.udl.jobs.clear();
+                self.udl.error = None;
+            }
+        } else if !self.udl.ready
+            && self.udl.root.is_some()
+            && !self.udl.busy
+            && self.udl.jobs.is_empty()
+        {
+            self.udl.load_attempted = false;
+            self.udl.error = None;
+        }
         self.refresh_udl_registry(cx);
         self.udl.visible = true;
         if self.udl.docked {
@@ -502,7 +670,55 @@ impl MatrixWindow {
         } else {
             self.present_floating(floating_windows::DialogKind::Udl, window, cx);
         }
+        if ask_conflict_reload {
+            self.prompt_udl_conflict_reload(window, cx);
+        }
         cx.notify();
+    }
+
+    fn prompt_udl_conflict_reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.udl.prompting || !self.udl.save_conflict || self.udl.root.is_none() {
+            return;
+        }
+        self.udl.prompting = true;
+        let root = self.udl.root.clone();
+        let generation = self.udl.generation;
+        let response = window.prompt(
+            gpui::PromptLevel::Warning,
+            "User Defined Language",
+            Some("udl.json changed in another instance. Discard local unsaved changes and reload from disk?"),
+            &[
+                gpui::PromptButton::ok("Reload"),
+                gpui::PromptButton::cancel("Keep Draft"),
+            ],
+            cx,
+        );
+        self.udl.prompt_task = Some(cx.spawn(async move |owner, cx| {
+            let answer = response.await;
+            if let Err(error) = owner.update(cx, |view, cx| {
+                view.udl.prompting = false;
+                let current_root = view
+                    .settings_store
+                    .as_ref()
+                    .map(|store| store.root().to_path_buf());
+                if root == current_root
+                    && generation == view.udl.generation
+                    && matches!(answer, Ok(0))
+                    && !view.udl.busy
+                {
+                    view.udl.ready = false;
+                    view.udl.load_attempted = false;
+                    view.udl.pending_save = false;
+                    view.udl.jobs.clear();
+                    view.udl.error = None;
+                    view.refresh_udl_registry(cx);
+                }
+                view.resume_udl_close_if_ready(cx);
+                cx.notify();
+            }) {
+                eprintln!("UDL conflict reload prompt lost its owner: {error}");
+            }
+        }));
     }
 
     pub(super) fn invalidate_udl_styles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -633,8 +849,9 @@ impl MatrixWindow {
         let root = self.udl.root.clone();
         let generation = self.udl.generation;
         if let Some(snapshot) = snapshot {
-            let directory = root
-                .clone()
+            let directory = self
+                .file_prompt_directory()
+                .ok()
                 .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
                 .unwrap_or_else(|| PathBuf::from("."));
             let name = self
@@ -707,21 +924,51 @@ impl MatrixWindow {
                     cx.notify();
                     return;
                 }
-                if snapshot.is_none()
-                    && !path
-                        .extension()
-                        .and_then(|ext| ext.to_str())
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+                if !path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
                 {
                     self.udl.error = Some(Text::resource("matrix-udl-choose-json", "Choose a JSON UDL definition file"));
                     self.notify_udl_error(cx);
                     let detail = self.udl.error.as_ref().map(|error| error.render(&self.native_locale()));
-                    self.prompt_udl_file_result(false, false, detail, cx);
-                } else {
-                    self.udl.jobs.push_back(match snapshot {
-                        Some(value) => IoJob::Export(path, value),
-                        None => IoJob::Import(path),
+                    self.prompt_udl_file_result(export, false, detail, cx);
+                } else if let Some(value) = snapshot {
+                    let targets_registry = current_root.as_ref().is_some_and(|dir| {
+                        let registry_path = dir.join("udl.json");
+                        let same_path = |a: &Path, b: &Path| {
+                            if a == b {
+                                return true;
+                            }
+                            let resolved_a = a.parent().and_then(|p| std::fs::canonicalize(p).ok()).and_then(|p| a.file_name().map(|n| p.join(n)));
+                            let resolved_b = b.parent().and_then(|p| std::fs::canonicalize(p).ok()).and_then(|p| b.file_name().map(|n| p.join(n)));
+                            if resolved_a.is_some() && resolved_a == resolved_b {
+                                return true;
+                            }
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::MetadataExt;
+                                if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+                                    return (ma.dev(), ma.ino()) == (mb.dev(), mb.ino());
+                                }
+                            }
+                            false
+                        };
+                        same_path(&path, &registry_path)
                     });
+                    if targets_registry {
+                        let error = Text::resource("matrix-udl-export-registry-conflict", "Cannot overwrite the UDL registry file udl.json");
+                        let detail = error.render(&self.native_locale());
+                        self.udl.error = Some(error);
+                        self.notify_udl_error(cx);
+                        self.prompt_udl_file_result(true, false, Some(detail), cx);
+                        cx.notify();
+                        return;
+                    }
+                    self.udl.jobs.push_back(IoJob::Export(path, value));
+                    self.start_udl_io(cx);
+                } else {
+                    self.udl.jobs.push_back(IoJob::Import(path));
                     self.start_udl_io(cx);
                 }
             }

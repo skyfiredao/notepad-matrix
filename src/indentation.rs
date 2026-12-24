@@ -1,7 +1,24 @@
 use crate::editor::{ByteOffset, EditError, EditSelectionPolicy, SelectionSet, TextTransform};
 use crate::input::{EditorSession, LineEnding};
 use crate::syntax::Language;
-use ropey::LineType;
+
+fn line_text(bytes: &crate::byte_buffer::ByteBuffer, line: usize) -> Result<String, EditError> {
+    let start = bytes.line_start(line).map_err(|error| EditError::Storage(error.to_string()))?;
+    let end = if line + 1 < bytes.line_count() {
+        bytes.line_start(line + 1).map_err(|error| EditError::Storage(error.to_string()))?
+    } else {
+        bytes.len()
+    };
+    let raw = bytes.slice(start..end).map_err(|error| EditError::Storage(error.to_string()))?.to_vec();
+    Ok(String::from_utf8_lossy(&raw).into_owned())
+}
+
+fn byte_at(bytes: &crate::byte_buffer::ByteBuffer, position: usize) -> Option<u8> {
+    if position >= bytes.len() {
+        return None;
+    }
+    bytes.slice(position..position + 1).ok().and_then(|slice| slice.to_vec().first().copied())
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
@@ -78,18 +95,23 @@ fn condition(line: &str) -> bool {
 }
 
 fn set_indent(editor: &mut EditorSession, line: usize, amount: usize) -> Result<(), EditError> {
-    let snapshot = editor.display_snapshot();
-    let start = snapshot.line_to_byte_idx(line, LineType::LF_CR);
-    let value = snapshot.line(line, LineType::LF_CR).to_string();
-    let prefix = value
-        .bytes()
+    let bytes = editor.document().byte_snapshot();
+    let start = bytes.line_start(line).map_err(|error| EditError::Storage(error.to_string()))?;
+    let end = if line + 1 < bytes.line_count() {
+        bytes.line_start(line + 1).map_err(|error| EditError::Storage(error.to_string()))?
+    } else {
+        bytes.len()
+    };
+    let raw = bytes.slice(start..end).map_err(|error| EditError::Storage(error.to_string()))?.to_vec();
+    let prefix = raw
+        .iter()
         .take_while(|byte| matches!(byte, b' ' | b'\t'))
         .count();
     let tabs = editor.tab_preferences();
     let text = if tabs.spaces { " ".repeat(amount) } else {
         format!("{}{}", "\t".repeat(amount / tabs.size), " ".repeat(amount % tabs.size))
     };
-    if value[..prefix] == text {
+    if &raw[..prefix] == text.as_bytes() {
         return Ok(());
     }
     let original = editor.selections();
@@ -167,19 +189,22 @@ pub fn after_character(
     if !newline && !matches!(character, '{' | '}') {
         return Ok(());
     }
-    let snapshot = editor.display_snapshot();
+    let bytes = editor.document().byte_snapshot();
     let caret = editor.selection().head.0;
-    let current = snapshot.byte_to_line_idx(caret, LineType::LF_CR);
+    if caret > bytes.len() {
+        return Ok(());
+    }
+    let current = bytes.line_index(caret).map_err(|error| EditError::Storage(error.to_string()))?;
     if newline
-        && (current == 0
-            || content(&snapshot.line(current - 1, LineType::LF_CR).to_string()).is_empty())
+        && (current == 0 || content(&line_text(&bytes, current - 1)?).is_empty())
     {
         return Ok(());
     }
     let previous = current.checked_sub(1);
-    let previous_text = previous
-        .map(|line| snapshot.line(line, LineType::LF_CR).to_string())
-        .unwrap_or_default();
+    let previous_text = match previous {
+        Some(line) => line_text(&bytes, line)?,
+        None => String::new(),
+    };
     let tab_size = editor.tab_preferences().size;
     let amount = columns(&previous_text, tab_size);
     let profile = if let Language::Builtin(id) = language {
@@ -233,8 +258,11 @@ pub fn after_character(
         });
         let mut target = amount;
         if let (Some((at, _)), Some(profile), Some(line)) = (candidate, profile, previous) {
-            let text = snapshot.to_string();
-            let offset = snapshot.line_to_byte_idx(line, LineType::LF_CR) + at;
+            let line_start = bytes.line_start(line).map_err(|error| EditError::Storage(error.to_string()))?;
+            let before_line = bytes.slice(0..line_start).map_err(|error| EditError::Storage(error.to_string()))?.to_vec();
+            let offset = String::from_utf8_lossy(&before_line).len() + at;
+            let all = bytes.slice(0..bytes.len()).map_err(|error| EditError::Storage(error.to_string()))?.to_vec();
+            let text = String::from_utf8_lossy(&all);
             let lexed = crate::lexers::lex(&text, profile)
                 .map_err(|error| EditError::Storage(error.to_string()))?;
             if lexed
@@ -250,21 +278,22 @@ pub fn after_character(
         }
     } else if newline {
         if content(&previous_text).ends_with('{') {
-            if caret < snapshot.len() && snapshot.byte(caret) == b'}' {
+            if byte_at(&bytes, caret) == Some(b'}') {
                 insert_below_caret(editor)?;
                 set_indent(editor, current + 1, amount)?;
             }
             set_indent(editor, current, amount + tab_size)?;
-        } else if (caret < snapshot.len() && snapshot.byte(caret) == b'{')
+        } else if byte_at(&bytes, caret) == Some(b'{')
             || matches!(key, "perl" | "rust" | "powershell" | "json" | "json5")
         {
             set_indent(editor, current, amount)?;
         } else if condition(&previous_text) {
             set_indent(editor, current, amount + tab_size)?;
         } else if amount > 0 {
-            let previous_condition = previous.filter(|line| *line > 0).is_some_and(|line| {
-                condition(&snapshot.line(line - 1, LineType::LF_CR).to_string())
-            });
+            let previous_condition = match previous.filter(|line| *line > 0) {
+                Some(line) => condition(&line_text(&bytes, line - 1)?),
+                None => false,
+            };
             set_indent(
                 editor,
                 current,
@@ -276,13 +305,15 @@ pub fn after_character(
             )?;
         }
     } else if character == '{' {
-        let start = snapshot
-            .line_to_byte_idx(current, LineType::LF_CR)
-            .max(1)
+        let start = bytes
+            .line_start(current)
+            .map_err(|error| EditError::Storage(error.to_string()))?
             .min(caret.saturating_sub(1));
-        if (start..caret.saturating_sub(1))
-            .all(|position| matches!(snapshot.byte(position), b' ' | b'\t'))
-        {
+        let prefix = bytes
+            .slice(start..caret.saturating_sub(1))
+            .map_err(|error| EditError::Storage(error.to_string()))?
+            .to_vec();
+        if prefix.iter().all(|byte| matches!(byte, b' ' | b'\t')) {
             set_indent(
                 editor,
                 current,
@@ -290,21 +321,20 @@ pub fn after_character(
             )?;
         }
     } else {
-        let text = snapshot.to_string();
+        let before = bytes
+            .slice(0..caret.saturating_sub(1))
+            .map_err(|error| EditError::Storage(error.to_string()))?
+            .to_vec();
         let mut balance = 0;
-        for (at, byte) in text.as_bytes()[..caret.saturating_sub(1)]
-            .iter()
-            .enumerate()
-            .rev()
-        {
+        for (at, byte) in before.iter().enumerate().rev() {
             if *byte == b'{' {
                 if balance == 0 {
-                    let line = snapshot.byte_to_line_idx(at, LineType::LF_CR);
+                    let line = bytes.line_index(at).map_err(|error| EditError::Storage(error.to_string()))?;
                     if line != current {
                         set_indent(
                             editor,
                             current,
-                            columns(&snapshot.line(line, LineType::LF_CR).to_string(), tab_size),
+                            columns(&line_text(&bytes, line)?, tab_size),
                         )?;
                     }
                     break;

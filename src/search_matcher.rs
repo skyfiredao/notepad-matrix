@@ -201,11 +201,15 @@ impl Matcher {
     }
 
     pub(crate) fn captures_in_bytes<'a>(&'a self, bytes: &'a crate::byte_buffer::ByteBuffer, start: usize, end: usize) -> Result<Option<Captures<'a>>, String> {
+        self.captures_in_bytes_cancellable(bytes, start, end, &mut || false)
+    }
+
+    pub(crate) fn captures_in_bytes_cancellable<'a>(&'a self, bytes: &'a crate::byte_buffer::ByteBuffer, start: usize, end: usize, should_stop: &mut dyn FnMut() -> bool) -> Result<Option<Captures<'a>>, String> {
         if start > end || end > bytes.len() { return Err("The regex range is outside the document".to_owned()); }
         let input = ExecutionInput { bytes, end };
         let first = input.cursor(start)?;
         let mut vm = SourceVm::new(self, input, first.clone(), false, false)?;
-        if !vm.find()? { return Ok(None); }
+        if !vm.find(should_stop)? { return Ok(None); }
         let groups = vm.results.groups.iter().map(|group| CapturedRange::new(group.start.clone(), group.end.clone(), group.matched)).collect();
         let prefix = CapturedRange::new(first.clone(), vm.results.groups[0].start.clone(), !input.same(&first, &vm.results.groups[0].start));
         let end = input.end_cursor()?;
@@ -223,14 +227,20 @@ impl Parser {
     }
     fn error(&self, message: &str) -> String {
         let position = self.at.min(self.units.len());
-        let start = position.saturating_sub(10);
-        let end = position.saturating_add(10).min(self.units.len());
+        let mut start = position.saturating_sub(10);
+        if start > 0 && (0xdc00..=0xdfff).contains(&self.units[start]) && (0xd800..=0xdbff).contains(&self.units[start - 1]) {
+            start -= 1;
+        }
+        let mut end = position.saturating_add(10).min(self.units.len());
+        if end > position && end < self.units.len() && (0xd800..=0xdbff).contains(&self.units[end - 1]) && (0xdc00..=0xdfff).contains(&self.units[end]) {
+            end += 1;
+        }
         let mut output = message.to_owned();
         output.push_str(if start != 0 || end != self.units.len() { "  The error occurred while parsing the regular expression fragment: '" } else { "  The error occurred while parsing the regular expression: '" });
         if start != end {
-            output.extend(self.units[start..position].iter().map(|&unit| char::from(unit as u8)));
+            output.extend(char::decode_utf16(self.units[start..position].iter().copied()).map(|ch| ch.unwrap_or(char::REPLACEMENT_CHARACTER)));
             output.push_str(">>>HERE>>>");
-            output.extend(self.units[position..end].iter().map(|&unit| char::from(unit as u8)));
+            output.extend(char::decode_utf16(self.units[position..end].iter().copied()).map(|ch| ch.unwrap_or(char::REPLACEMENT_CHARACTER)));
         }
         output.push_str("'.");
         output
@@ -1430,14 +1440,23 @@ impl<'m, 'i> SourceVm<'m, 'i> {
             independent: false, depth: 0, recursive_result: false, unwound_assertion: false, unwound_alternative: false, found: false, not_null, not_initial_null,
         })
     }
-    fn find(&mut self) -> Result<bool, String> {
+    fn find(&mut self, should_stop: &mut dyn FnMut() -> bool) -> Result<bool, String> {
         let mut first = true;
+        let mut checks = 0usize;
         loop {
+            checks = checks.wrapping_add(1);
+            if checks & 0x3ff == 0 && should_stop() { return Ok(false); }
             if matches!(self.engine.matcher.program.restart, Restart::Any) {
-                while !self.engine.input.at_end(&self.position) && !self.engine.matcher.program.root_map.can_start(self.engine.input.value(&self.position), 3) { self.engine.input.next(&mut self.position)?; }
+                while !self.engine.input.at_end(&self.position) && !self.engine.matcher.program.root_map.can_start(self.engine.input.value(&self.position), 3) {
+                    checks = checks.wrapping_add(1);
+                    if checks & 0xfff == 0 && should_stop() { return Ok(false); }
+                    self.engine.input.next(&mut self.position)?;
+                }
                 if self.engine.input.at_end(&self.position) && self.engine.matcher.program.root_map.nullable == 0 { return Ok(false); }
             } else if !first {
                 while !self.engine.matcher.program.root_map.can_start(self.engine.input.value(&self.position), 3) {
+                    checks = checks.wrapping_add(1);
+                    if checks & 0xfff == 0 && should_stop() { return Ok(false); }
                     if !self.engine.advance_candidate(&mut self.position)? { return Ok(false); }
                 }
             }

@@ -303,7 +303,9 @@ impl MatrixWindow {
         }
         PanelLayout::from_json(&value["layout"])?;
         crate::folder_workspace::FolderWorkspace::restore(&value["folder"])?;
-        self.projects.restore(&value["projects"])?;
+        if !(0..3).any(|index| self.projects.model.panel(index).is_ok_and(|panel| panel.dirty())) {
+            self.projects.restore(&value["projects"])?;
+        }
         self.restore_folder_workspace(&value["folder"], window, cx)?;
         self.panels.preserved = value.clone();
         self.restore_panel_layout(&value["layout"], window, cx)
@@ -650,7 +652,7 @@ impl MatrixWindow {
             |_, _, _| (),
             move |_, _, window, _| {
                 let owner = resize_owner.clone();
-                window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, _, cx| {
+                window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, window, cx| {
                     if matrix_surface::locked() || phase != gpui::DispatchPhase::Bubble {
                         return;
                     }
@@ -665,13 +667,14 @@ impl MatrixWindow {
                             view.panels.resize = None;
                             return;
                         }
-                        let delta = match p.dock {
-                            DockSide::Left => f32::from(event.position.x - origin.x),
-                            DockSide::Right => f32::from(origin.x - event.position.x),
-                            DockSide::Top => f32::from(event.position.y - origin.y),
-                            DockSide::Bottom => f32::from(origin.y - event.position.y),
+                        let viewport = window.viewport_size();
+                        let (delta, limit) = match p.dock {
+                            DockSide::Left => (f32::from(event.position.x - origin.x), (f32::from(viewport.width) - 160.).max(40.)),
+                            DockSide::Right => (f32::from(origin.x - event.position.x), (f32::from(viewport.width) - 160.).max(40.)),
+                            DockSide::Top => (f32::from(event.position.y - origin.y), (f32::from(viewport.height) - 160.).max(40.)),
+                            DockSide::Bottom => (f32::from(origin.y - event.position.y), (f32::from(viewport.height) - 160.).max(40.)),
                         };
-                        if let Err(error) = view.panels.layout.resize(id, (size + delta).max(40.)) {
+                        if let Err(error) = view.panels.layout.resize(id, (size + delta).clamp(40., limit)) {
                             eprintln!("panel resize: {error}");
                         }
                         cx.notify();
@@ -735,7 +738,7 @@ impl MatrixWindow {
             .flex_col()
             .min_h(px(0.))
             .min_w(px(0.))
-            .flex_shrink_0()
+            .flex_shrink(1.)
             .when(floating, |frame| frame.size_full())
             .when(
                 !floating && matches!(p.dock, DockSide::Left | DockSide::Right),

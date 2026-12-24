@@ -64,9 +64,16 @@ struct PreviewMenu {
     menu: crate::menu::MenuBar,
 }
 
+#[derive(Default)]
+struct TableColumnState {
+    columns: Vec<(f32, f32)>,
+    measured: std::collections::BTreeSet<usize>,
+}
+
 struct TableLayout {
     rows: std::ops::Range<usize>,
-    columns: std::cell::OnceCell<Vec<(f32, f32)>>,
+    fingerprint: u64,
+    columns: std::cell::RefCell<TableColumnState>,
     scroll: gpui::ScrollHandle,
     scrollbar_bounds: std::rc::Rc<std::cell::Cell<Bounds<gpui::Pixels>>>,
 }
@@ -80,6 +87,7 @@ fn table_layouts(document: &RenderDocument) -> std::collections::BTreeMap<usize,
             continue;
         }
         let start = index;
+        let fingerprint = document.rows[start].fingerprint;
         index += 1;
         while document
             .rows
@@ -92,6 +100,7 @@ fn table_layouts(document: &RenderDocument) -> std::collections::BTreeMap<usize,
             start,
             TableLayout {
                 rows: start..index,
+                fingerprint,
                 columns: Default::default(),
                 scroll: gpui::ScrollHandle::new(),
                 scrollbar_bounds: Default::default(),
@@ -164,50 +173,66 @@ impl TableLayout {
         left..left + thumb
     }
 
-    fn widths(&self, document: &RenderDocument, available: f32, window: &Window) -> Vec<f32> {
-        let columns = self.columns.get_or_init(|| {
-            let mut columns = Vec::<(f32, f32)>::new();
-            for row in &document.rows[self.rows.clone()] {
-                let RowContent::Table { cells, heading, .. } = &row.content else {
-                    continue;
-                };
-                columns.resize(columns.len().max(cells.len()), (0., 0.));
-                for (column, cell) in columns.iter_mut().zip(cells) {
-                    let mut line_start = 0;
-                    for line in cell.text.split_inclusive('\n') {
-                        let end = line_start + line.trim_end_matches(['\r', '\n']).len();
-                        column.1 =
-                            column
-                                .1
-                                .max(table_text_width(cell, line_start..end, *heading, window));
-                        line_start += line.len();
-                    }
-                    let mut word_start = 0;
-                    for (offset, _) in unicode_linebreak::linebreaks(&cell.text) {
-                        let end = word_start + cell.text[word_start..offset].trim_end().len();
-                        column.0 =
-                            column
-                                .0
-                                .max(table_text_width(cell, word_start..end, *heading, window));
-                        word_start = offset;
-                    }
-                    if !cell.media.is_empty() {
-                        column.0 = column.0.max(120.);
-                        column.1 = column.1.max(240.);
-                    }
-                }
+    fn measure_row(state: &mut TableColumnState, document: &RenderDocument, row_index: usize, window: &Window) -> bool {
+        if !state.measured.insert(row_index) {
+            return false;
+        }
+        let Some(row) = document.rows.get(row_index) else {
+            return false;
+        };
+        let RowContent::Table { cells, heading, .. } = &row.content else {
+            return false;
+        };
+        let mut expanded = false;
+        if cells.len() > state.columns.len() {
+            state.columns.resize(cells.len(), (21., 21.));
+            expanded = true;
+        }
+        for (column, cell) in state.columns.iter_mut().zip(cells) {
+            let old = *column;
+            let mut min_w = (column.0 - 21.).max(0.);
+            let mut max_w = (column.1 - 21.).max(0.);
+            let mut line_start = 0;
+            for line in cell.text.split_inclusive('\n') {
+                let end = line_start + line.trim_end_matches(['\r', '\n']).len();
+                max_w = max_w.max(table_text_width(cell, line_start..end, *heading, window));
+                line_start += line.len();
             }
-            for (minimum, maximum) in &mut columns {
-                *minimum = minimum.ceil() + 21.;
-                *maximum = maximum.max(*minimum - 21.).ceil() + 21.;
+            let mut word_start = 0;
+            for (offset, _) in unicode_linebreak::linebreaks(&cell.text) {
+                let end = word_start + cell.text[word_start..offset].trim_end().len();
+                min_w = min_w.max(table_text_width(cell, word_start..end, *heading, window));
+                word_start = offset;
             }
-            columns
-        });
+            if !cell.media.is_empty() {
+                min_w = min_w.max(120.);
+                max_w = max_w.max(240.);
+            }
+            column.0 = min_w.ceil() + 21.;
+            column.1 = max_w.max(min_w).ceil() + 21.;
+            if *column != old {
+                expanded = true;
+            }
+        }
+        expanded
+    }
+
+    fn widths(&self, document: &RenderDocument, row_index: usize, available: f32, window: &Window) -> (Vec<f32>, bool) {
+        let mut state = self.columns.borrow_mut();
+        let initial = state.measured.is_empty();
+        if initial {
+            let sample_end = self.rows.end.min(self.rows.start.saturating_add(64));
+            for index in self.rows.start..sample_end {
+                Self::measure_row(&mut state, document, index, window);
+            }
+        }
+        let expanded = !initial && Self::measure_row(&mut state, document, row_index, window);
+        let columns = &state.columns;
         let minimum = columns.iter().map(|column| column.0).sum::<f32>();
         let maximum = columns.iter().map(|column| column.1).sum::<f32>();
         let extra = (available - 2. - minimum).max(0.).min(maximum - minimum);
         let flexibility = maximum - minimum;
-        columns
+        let widths = columns
             .iter()
             .map(|&(min, max)| {
                 min + if flexibility > 0. {
@@ -216,7 +241,8 @@ impl TableLayout {
                     0.
                 }
             })
-            .collect()
+            .collect();
+        (widths, expanded)
     }
 }
 
@@ -647,6 +673,7 @@ impl MatrixWindow {
             value,
             row,
             cell: 0,
+            offset: 0,
             links: Vec::new(),
             geometry: self.markdown_preview.selection.geometry.clone(),
         }.into_any_element()
@@ -794,7 +821,22 @@ impl MatrixWindow {
                     }
                     view.markdown_preview.diagrams.clear();
                 }
-                view.markdown_preview.tables = table_layouts(&document);
+                let mut old_tables = if same_buffer {
+                    view.markdown_preview
+                        .tables
+                        .values()
+                        .map(|table| (table.fingerprint, table.scroll.clone()))
+                        .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
+                let mut tables = table_layouts(&document);
+                for table in tables.values_mut() {
+                    if let Some(pos) = old_tables.iter().position(|(fp, _)| *fp == table.fingerprint) {
+                        table.scroll = old_tables.remove(pos).1;
+                    }
+                }
+                view.markdown_preview.tables = tables;
                 view.markdown_preview.selection.clear();
                 view.markdown_preview.context_menu = None;
                 view.markdown_preview.document = Some(Arc::new(document));
@@ -1191,8 +1233,9 @@ impl MatrixWindow {
         }
         match crate::markdown::resolve_destination(destination, owner.base.as_deref()) {
             Destination::External(url) => cx.open_url(&url),
-            Destination::Local(path) => {
-                if let Ok(url) = url::Url::from_file_path(path) {
+            Destination::Local(path, fragment) => {
+                if let Ok(mut url) = url::Url::from_file_path(path) {
+                    url.set_fragment(fragment.as_deref());
                     cx.open_url(url.as_str());
                 }
             }
@@ -1208,9 +1251,10 @@ impl MatrixWindow {
         }
     }
 
-    fn markdown_inline(
+    fn markdown_inline_slice(
         &self,
         inline: &PreparedInline,
+        slice: std::ops::Range<usize>,
         id: usize,
         row_index: usize,
         bold: bool,
@@ -1219,10 +1263,15 @@ impl MatrixWindow {
         let runs = inline
             .spans
             .iter()
-            .map(|span| {
+            .filter_map(|span| {
+                let start = span.range.start.max(slice.start);
+                let end = span.range.end.min(slice.end);
+                if start >= end {
+                    return None;
+                }
                 let font = inline_font(&span.style, bold);
-                gpui::TextRun {
-                    len: span.range.len(),
+                Some(gpui::TextRun {
+                    len: end - start,
                     font,
                     color: if span.style.link.is_some() {
                         rgb(0x0078d4).into()
@@ -1241,17 +1290,37 @@ impl MatrixWindow {
                         thickness: px(1.),
                         ..Default::default()
                     }),
-                }
+                })
             })
             .collect();
-        let value = gpui::SharedString::from(inline.text.clone());
-        let selected = self.markdown_preview.selection.range(row_index, id, inline.text.len());
+        let slice_text = inline.text.get(slice.clone()).unwrap_or_default();
+        let value = gpui::SharedString::from(slice_text.to_owned());
+        let selected = self
+            .markdown_preview
+            .selection
+            .range(row_index, id, inline.text.len())
+            .and_then(|range| {
+                let start = range.start.max(slice.start);
+                let end = range.end.min(slice.end);
+                (start < end).then(|| (start - slice.start)..(end - slice.start))
+            });
+        let links = inline
+            .spans
+            .iter()
+            .filter(|span| span.style.link.is_some())
+            .filter_map(|span| {
+                let start = span.range.start.max(slice.start);
+                let end = span.range.end.min(slice.end);
+                (start < end).then(|| (start - slice.start)..(end - slice.start))
+            })
+            .collect();
         markdown_selection::Text {
             text: gpui::StyledText::new(value.clone()).with_runs(markdown_selection::selected_runs(runs, selected)),
             value,
             row: row_index,
             cell: id,
-            links: inline.spans.iter().filter(|span| span.style.link.is_some()).map(|span| span.range.clone()).collect(),
+            offset: slice.start,
+            links,
             geometry: self.markdown_preview.selection.geometry.clone(),
         }.into_any_element()
     }
@@ -1277,7 +1346,7 @@ impl MatrixWindow {
             .aria_label(media.alt.clone())
             .w_full()
             .min_w(px(0.));
-        if let Destination::Local(path) =
+        if let Destination::Local(path, _) =
             crate::markdown::resolve_destination(&media.destination, owner.base.as_deref())
         {
             image = image.child(
@@ -1329,23 +1398,25 @@ impl MatrixWindow {
         owner: &Owner,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        div()
+        let mut block = div()
             .id(("markdown-inline-block", id))
             .w_full()
             .min_w(px(0.))
             .flex()
-            .flex_col()
-            .when(!inline.text.is_empty(), |block| {
-                block.child(self.markdown_inline(inline, id, row_index, bold))
-            })
-            .children(
-                inline
-                    .media
-                    .iter()
-                    .enumerate()
-                    .map(|(index, media)| self.markdown_image(media, index, owner, cx)),
-            )
-            .into_any_element()
+            .flex_col();
+        let mut cursor = 0;
+        for (index, media) in inline.media.iter().enumerate() {
+            let split = media.offset.clamp(cursor, inline.text.len());
+            if split > cursor {
+                block = block.child(self.markdown_inline_slice(inline, cursor..split, id, row_index, bold));
+                cursor = split;
+            }
+            block = block.child(self.markdown_image(media, index, owner, cx));
+        }
+        if cursor < inline.text.len() {
+            block = block.child(self.markdown_inline_slice(inline, cursor..inline.text.len(), id, row_index, bold));
+        }
+        block.into_any_element()
     }
 
     fn markdown_row(
@@ -1485,7 +1556,13 @@ impl MatrixWindow {
                     - if marker { 34. } else { 0. }
                     - if row.quote_depth != 0 { 4. } else { 0. })
                 .max(1.);
-                let widths = table.widths(document, available, window);
+                let (widths, expanded) = table.widths(document, row_index, available, window);
+                if expanded {
+                    let entity = cx.entity();
+                    window.on_next_frame(move |_, cx| {
+                        entity.update(cx, |_, cx| cx.notify());
+                    });
+                }
                 let content_width = widths.iter().sum::<f32>() + 2.;
                 let border = rgb(if self.dark { 0x484848 } else { 0xd0d0d0 });
                 let cells = cells

@@ -227,6 +227,7 @@ pub(super) struct FileSearchState {
     cancel: Option<Arc<AtomicBool>>,
     progress: Option<Arc<crate::find_in_files::FileSearchProgress>>,
     result_batches: Option<std::sync::mpsc::Receiver<crate::finder::SearchBatch>>,
+    pending_targets: Vec<(Option<PathBuf>, String, crate::workspace::BufferId, Arc<()>)>,
     results: crate::finder::Results,
     results_focus: FocusHandle,
     results_scroll: gpui::UniformListScrollHandle,
@@ -273,6 +274,7 @@ impl FileSearchState {
             cancel: None,
             progress: None,
             result_batches: None,
+            pending_targets: Vec::new(),
             results: crate::finder::Results::default(),
             results_focus: cx.focus_handle(),
             results_scroll: gpui::UniformListScrollHandle::new(),
@@ -321,6 +323,9 @@ impl MatrixWindow {
         let mut opened: Vec<crate::find_in_files::OpenSearchDocument> = Vec::new();
         if !self.files_search.ignore_unsaved_changes {
             for buffer in self.workspace.buffers() {
+                if buffer.disk_file.as_ref().is_some_and(crate::files::DiskFile::is_placeholder) {
+                    continue;
+                }
                 let document = buffer.editor.document();
                 let path = buffer.disk_file.as_ref().map_or_else(|| PathBuf::from(buffer.name()), |file| file.path().to_path_buf());
                 if let Some(index) = identities.iter().position(|identity| identity.shares_document_with(document)) {
@@ -513,8 +518,14 @@ impl MatrixWindow {
             self.files_search.results_selected = index;
             self.reveal_finder_row(index, gpui::ScrollStrategy::Center);
         }
+        let (buffer_id, revision) = if let Row::Line(_, doc, _) = row {
+            let found = &self.files_search.results.searches[search_index].documents[doc];
+            (found.buffer_id, found.revision.clone())
+        } else {
+            (None, None)
+        };
         self.files_search.results_visible = true;
-        self.open_result_target(path, range, window, cx);
+        self.open_result_target(path, buffer_id, revision, range, window, cx);
     }
 
     fn reveal_finder_row(&self, index: usize, strategy: gpui::ScrollStrategy) {
@@ -791,7 +802,7 @@ impl MatrixWindow {
             cx.notify();
             return;
         }
-        self.begin_streamed_search_results(&query, cx);
+        self.begin_streamed_search_results(&query, false, cx);
         let (sender, receiver) = std::sync::mpsc::sync_channel(2);
         self.files_search.result_batches = Some(receiver);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -823,7 +834,7 @@ impl MatrixWindow {
         cx.notify();
     }
 
-    fn begin_streamed_search_results(&mut self, query: &str, cx: &mut Context<Self>) {
+    fn begin_streamed_search_results(&mut self, query: &str, disk_only_modified: bool, cx: &mut Context<Self>) {
         self.files_search.created = true;
         if !self.files_search.cancel.as_ref().is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
             self.set_find_status(find_surface::FindStatus::NoMessage, "");
@@ -831,6 +842,23 @@ impl MatrixWindow {
         self.activate_main_finder(cx);
         self.cancel_finder_drag();
         self.files_search.results.start_search(query, self.files_search.results_purge);
+        self.files_search.pending_targets = if disk_only_modified {
+            Vec::new()
+        } else {
+            self.workspace
+                .buffers()
+                .iter()
+                .filter(|buffer| !buffer.disk_file.as_ref().is_some_and(crate::files::DiskFile::is_placeholder))
+                .map(|buffer| {
+                    (
+                        buffer.disk_file.as_ref().map(|file| file.path().to_path_buf()),
+                        buffer.name(),
+                        buffer.id(),
+                        buffer.editor.document().text_revision(),
+                    )
+                })
+                .collect()
+        };
         self.files_search.results_selected = 0;
         self.files_search.text_anchor = None;
         self.files_search.text_head = None;
@@ -871,6 +899,23 @@ impl MatrixWindow {
         self.drain_search_batches(usize::MAX, cx);
         self.files_search.result_batches = None;
         self.files_search.results.finish_search(query, options, completion);
+        let targets = std::mem::take(&mut self.files_search.pending_targets);
+        if let Some(search) = self.files_search.results.searches.first_mut() {
+            for doc in &mut search.documents {
+                let path = PathBuf::from(&doc.name);
+                let canonical = path.canonicalize().ok();
+                if let Some((_, _, id, revision)) = targets.iter().find(|(disk_path, name, _, _)| {
+                    if let Some(disk_path) = disk_path {
+                        *disk_path == path || canonical.as_ref().is_some_and(|canon| disk_path == canon)
+                    } else {
+                        *name == doc.name
+                    }
+                }) {
+                    doc.buffer_id = Some(*id);
+                    doc.revision = Some(revision.clone());
+                }
+            }
+        }
         let hits = self.files_search.results.searches.first().map_or(0, |search| search.hits);
         let error = self.files_search.results.searches.first().and_then(|search| search.search_error.clone());
         if hits > 0 {
@@ -1183,13 +1228,14 @@ impl MatrixWindow {
         } else { filters };
         let request = FileSearchRequest {
             mode: self.find_options.mode,
-            directory: PathBuf::from(directory),
+            directory: if self.find_project_mode { PathBuf::new() } else { PathBuf::from(directory) },
             filters,
             query,
             match_case: self.find_options.match_case,
             whole_word: self.find_options.whole_word,
             recursive: self.files_search.recursive,
             hidden_directories: self.files_search.hidden_directories,
+            detect_encoding: self.pref_bool("DetectEncoding", true),
             open_documents: Default::default(),
         };
         let (identities, mut opened) = self.capture_open_search_documents();
@@ -1243,11 +1289,25 @@ impl MatrixWindow {
         let discovery_progress = progress.clone();
         let task = cx.background_executor().spawn(async move {
             if let Some(paths) = project_paths {
-                crate::find_in_files::FileCandidates { paths, ..Default::default() }
+                let mut seen = std::collections::BTreeSet::new();
+                let mut deduped = Vec::with_capacity(paths.len());
+                let mut cancelled = false;
+                for path in paths {
+                    if discovery_cancel.load(Ordering::Relaxed) {
+                        cancelled = true;
+                        break;
+                    }
+                    let key = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                    if seen.insert(key) {
+                        deduped.push(path);
+                    }
+                }
+                crate::find_in_files::FileCandidates { paths: deduped, cancelled, ..Default::default() }
             } else {
                 crate::find_in_files::discover_files(&discovery_request, &discovery_cancel, Some(&discovery_progress))
             }
         });
+        let ignore_unsaved_changes = self.files_search.ignore_unsaved_changes;
         let document_window = self.document_window;
         cx.spawn_in(window, async move |view, cx| {
             let candidates = task.await;
@@ -1263,7 +1323,7 @@ impl MatrixWindow {
             progress.record(std::path::Path::new(""), 0, total, 0, false);
             if let Err(error) = view.update(cx, |view, cx| {
                 if !replacing {
-                    view.begin_streamed_search_results(&query, cx);
+                    view.begin_streamed_search_results(&query, ignore_unsaved_changes, cx);
                 }
                 cx.notify();
             }) { eprintln!("file search could not begin in its document: {error}"); return; }
@@ -1272,7 +1332,7 @@ impl MatrixWindow {
                 let mut errors: Vec<crate::localization::Text> = candidates.errors.into_iter().map(Into::into).collect();
                 for (index, path) in candidates.paths.into_iter().enumerate() {
                     if cancel.load(Ordering::Relaxed) { results.cancelled = true; break; }
-                    let opened = match view.update(cx, |view, _| view.replace_open_file_search_target(&path, &query, &replacement, options, &mut errors)) {
+                    let opened = match view.update(cx, |view, _| view.replace_open_file_search_target(&path, &query, &replacement, options, ignore_unsaved_changes, &mut errors)) {
                         Ok(result) => result,
                         Err(error) => { errors.push(error.to_string().into()); break; }
                     };
@@ -1313,8 +1373,11 @@ impl MatrixWindow {
                     (result, updates)
                 }).await;
                 FileOperationResult::Search(crate::finder::SearchCompletion {
-                    searched: result.files_searched, selection_scope: false,
-                    errors: result.errors, search_error: result.search_error,
+                    searched: result.files_searched,
+                    selection_scope: false,
+                    cancelled: result.cancelled,
+                    errors: result.errors,
+                    search_error: result.search_error,
                 }, updates)
             };
             match document_window.update(cx, |_, window, cx| {
@@ -1354,10 +1417,10 @@ impl MatrixWindow {
         cx.notify();
     }
 
-    fn replace_open_file_search_target(&mut self, path: &std::path::Path, query: &str, replacement: &str, options: crate::search::LiteralOptions, errors: &mut Vec<crate::localization::Text>) -> Option<crate::find_in_files::FileReplaceResults> {
-        if self.files_search.ignore_unsaved_changes { return None; }
+    fn replace_open_file_search_target(&mut self, path: &std::path::Path, query: &str, replacement: &str, options: crate::search::LiteralOptions, ignore_unsaved_changes: bool, errors: &mut Vec<crate::localization::Text>) -> Option<crate::find_in_files::FileReplaceResults> {
+        if ignore_unsaved_changes { return None; }
         let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        let buffer = self.workspace.buffers_mut().find(|buffer| buffer.disk_file.as_ref().is_some_and(|file| file.path() == canonical))?;
+        let buffer = self.workspace.buffers_mut().find(|buffer| buffer.disk_file.as_ref().is_some_and(|file| !file.is_placeholder() && file.path() == canonical))?;
         let mut results = crate::find_in_files::FileReplaceResults::default();
         if buffer.editor.document().len_bytes() == 0 { return Some(results); }
         let mut editor = buffer.editor.clone_view();
@@ -1367,7 +1430,7 @@ impl MatrixWindow {
                 results.replaced = count;
                 let intent = buffer.save_intent();
                 if let Some(file) = &buffer.disk_file {
-                    match file.save_with_format(intent.snapshot(), intent.format()) {
+                    match file.save_with_byte_format(intent.snapshot(), intent.format(), buffer.byte_code_page()) {
                         Ok(file) => {
                             if let Err(error) = self.workspace.complete_save(&intent, file, crate::workspace::SaveCompletion::Primary) {
                                 results.errors.push(format!("{}: {error}", path.display()));
@@ -1475,6 +1538,8 @@ impl MatrixWindow {
     fn open_result_target(
         &mut self,
         path: PathBuf,
+        buffer_id: Option<crate::workspace::BufferId>,
+        revision: Option<Arc<()>>,
         range: std::ops::Range<ByteOffset>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1491,31 +1556,89 @@ impl MatrixWindow {
             return;
         }
         let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
-        let opened = self
-            .workspace
-            .buffers()
-            .iter()
-            .find(|buffer| {
-                buffer.disk_file.as_ref().map_or_else(
-                    || std::path::Path::new(&buffer.name()) == path,
-                    |file| file.path() == canonical,
-                )
-            })
-            .map(|buffer| buffer.id());
+        let opened = if let Some(target_id) = buffer_id {
+            self.workspace
+                .buffers()
+                .iter()
+                .find(|buffer| buffer.id() == target_id && !buffer.disk_file.as_ref().is_some_and(crate::files::DiskFile::is_placeholder))
+                .map(|buffer| buffer.id())
+                .or_else(|| {
+                    self.workspace
+                        .buffers()
+                        .iter()
+                        .find(|buffer| buffer.disk_file.as_ref().is_some_and(|file| !file.is_placeholder() && file.path() == canonical))
+                        .map(|buffer| buffer.id())
+                })
+        } else {
+            self.workspace
+                .buffers()
+                .iter()
+                .find(|buffer| buffer.disk_file.as_ref().is_some_and(|file| !file.is_placeholder() && file.path() == canonical))
+                .map(|buffer| buffer.id())
+        };
         if let Some(id) = opened {
+            if let Some(saved_revision) = &revision
+                && let Some(buffer) = self.workspace.buffers().iter().find(|buffer| buffer.id() == id)
+                && !Arc::ptr_eq(saved_revision, &buffer.editor.document().text_revision())
+            {
+                self.notify_editor_error(
+                    "Document changed since search; search again before selecting a match".into(),
+                    cx,
+                );
+                return;
+            }
+            if revision.is_none()
+                && self.workspace.buffers().iter().any(|buffer| buffer.id() == id && buffer.is_modified())
+            {
+                self.notify_editor_error(
+                    "Document has unsaved changes; search again or save before selecting a disk match".into(),
+                    cx,
+                );
+                return;
+            }
             if self.activate_buffer(id, window, cx) {
                 let result = self.select_search_result(range, false, window, cx);
                 self.editor_changed(result, window, cx);
             }
             return;
         }
+        if buffer_id.is_some() && !path.is_file() {
+            self.notify_editor_error("Document is no longer open".into(), cx);
+            return;
+        }
         self.file_busy = true;
-        let task = cx
-            .background_executor()
-            .spawn(async move { crate::files::DiskFile::load_byte_buffer(&path) });
+        let detect_encoding = self.pref_bool("DetectEncoding", true);
+        let suppress_warning = self.preferences.settings["largeFileRestriction"]["suppress2GBWarning"].as_bool().unwrap_or(false);
+        let executor = cx.background_executor().clone();
         let document_window = self.document_window;
         cx.spawn_in(window, async move |view, cx| {
-            let result = task.await;
+            let huge = if suppress_warning {
+                false
+            } else {
+                let check_path = path.clone();
+                executor.spawn(async move {
+                    std::fs::metadata(&check_path).is_ok_and(|metadata| {
+                        let size = metadata.len();
+                        size.saturating_add((1_u64 << 20).min(size / 6)) > i32::MAX as u64
+                    })
+                }).await
+            };
+            if huge {
+                let message = format!("{}\n\n打开 2GB 以上的大文件可能需要几分钟。是否打开？", path.display());
+                let prompt = match view.update_in(cx, |_, window, cx| {
+                    window.prompt(gpui::PromptLevel::Warning, "打开大文件警告", Some(&message), &[gpui::PromptButton::ok("是"), gpui::PromptButton::cancel("否")], cx)
+                }) {
+                    Ok(prompt) => prompt,
+                    Err(error) => { eprintln!("search large file confirmation unavailable: {error}"); return; }
+                };
+                if !matches!(prompt.await, Ok(0)) {
+                    let _ = view.update_in(cx, |view, _, cx| { view.file_busy = false; cx.notify(); });
+                    return;
+                }
+            }
+            let result = executor
+                .spawn(async move { crate::files::DiskFile::load_byte_buffer_with_detect(&path, detect_encoding) })
+                .await;
             match document_window.update(cx, |_, window, cx| {
                 view.update(cx, |view, cx| {
                     view.file_busy = false;
@@ -1527,6 +1650,7 @@ impl MatrixWindow {
                             match view.workspace.open_buffer_bytes(file, bytes) {
                                 Ok(_) => {
                                     view.reset_active_view(window, cx);
+                                    view.preferences_apply_large_file_open_policy(window, cx);
                                     let result = view.select_search_result(range, false, window, cx);
                                     view.editor_changed(result, window, cx);
                                 }
@@ -2030,14 +2154,21 @@ impl MatrixWindow {
                 };
                 line.highlights
                     .iter()
-                    .position(|range| range.start <= byte && byte <= range.end)
+                    .position(|range| range.start <= byte && byte < range.end)
+                    .or_else(|| {
+                        line.highlights
+                            .iter()
+                            .position(|range| range.start <= byte && byte <= range.end)
+                    })
             })
             .unwrap_or(0);
         let Some(range) = line.ranges.get(occurrence).cloned() else {
             return;
         };
         let path = PathBuf::from(&doc.name);
-        self.open_result_target(path, range, window, cx);
+        let buffer_id = doc.buffer_id;
+        let revision = doc.revision.clone();
+        self.open_result_target(path, buffer_id, revision, range, window, cx);
     }
 
     fn copy_finder(&mut self, command: FinderCopy, window: &mut Window, cx: &mut Context<Self>) {
@@ -2109,41 +2240,106 @@ impl MatrixWindow {
         if !self.cancel_view_composition(window, cx) {
             return;
         }
-        let targets: Vec<_> = paths
-            .into_iter()
-            .map(|path| {
-                let opened = self.workspace.buffers().iter().any(|buffer| {
-                    buffer.disk_file.as_ref().map_or_else(
-                        || std::path::Path::new(&buffer.name()) == path,
-                        |file| file.path() == path,
-                    )
-                });
-                (path, opened)
-            })
-            .collect();
         self.file_busy = true;
-        let task = cx.background_executor().spawn(async move {
-            targets
-                .into_iter()
-                .map(|(path, opened)| {
-                    let result = if opened {
-                        Ok(None)
-                    } else {
-                        crate::files::DiskFile::load_byte_buffer(&path).map(Some)
-                    };
-                    (path, result)
-                })
-                .collect::<Vec<_>>()
-        });
+        let detect_encoding = self.pref_bool("DetectEncoding", true);
+        let suppress_warning = self.preferences.settings["largeFileRestriction"]["suppress2GBWarning"].as_bool().unwrap_or(false);
+        let executor = cx.background_executor().clone();
         let document_window = self.document_window;
         cx.spawn_in(window, async move |view, cx| {
-            let loaded = task.await;
-            match document_window.update(cx, |_, window, cx| {
-                view.update(cx, |view, cx| {
-                    view.file_busy = false;
-                    let mut errors = Vec::new();
-                    let mut opened_any = false;
-                    for (path, result) in loaded {
+            let activate_in_batch = |view: &mut MatrixWindow, id: crate::workspace::BufferId, window: &mut Window, cx: &mut Context<MatrixWindow>| -> bool {
+                if id == view.workspace.active().id() {
+                    view.editor_focus.focus(window, cx);
+                    return true;
+                }
+                if !view.cancel_view_composition(window, cx) {
+                    return false;
+                }
+                match view.workspace.activate(id) {
+                    Ok(()) => {
+                        view.reset_active_view(window, cx);
+                        true
+                    }
+                    Err(error) => {
+                        view.notify_editor_error(error.to_string(), cx);
+                        false
+                    }
+                }
+            };
+            let mut errors = Vec::new();
+            let mut opened_any = false;
+            for path in paths {
+                let existing = match document_window.update(cx, |_, window, cx| {
+                    view.update(cx, |view, cx| {
+                        let id = view
+                            .workspace
+                            .buffers()
+                            .iter()
+                            .find(|buffer| {
+                                buffer.disk_file.as_ref().map_or_else(
+                                    || std::path::Path::new(&buffer.name()) == path,
+                                    |file| file.path() == path,
+                                )
+                            })
+                            .map(|buffer| buffer.id());
+                        if let Some(id) = id {
+                            let activated = activate_in_batch(view, id, window, cx);
+                            cx.notify();
+                            Some(activated)
+                        } else {
+                            None
+                        }
+                    })
+                }) {
+                    Ok(Ok(existing)) => existing,
+                    Ok(Err(error)) | Err(error) => {
+                        eprintln!("open selected result paths could not reach its window: {error}");
+                        return;
+                    }
+                };
+                if let Some(activated) = existing {
+                    opened_any |= activated;
+                    continue;
+                }
+                let huge = if suppress_warning {
+                    false
+                } else {
+                    let check_path = path.clone();
+                    executor.spawn(async move {
+                        std::fs::metadata(&check_path).is_ok_and(|metadata| {
+                            let size = metadata.len();
+                            size.saturating_add((1_u64 << 20).min(size / 6)) > i32::MAX as u64
+                        })
+                    }).await
+                };
+                if huge {
+                    let message = format!("{}\n\n打开 2GB 以上的大文件可能需要几分钟。是否打开？", path.display());
+                    let prompt = match document_window.update(cx, |_, window, cx| {
+                        window.prompt(
+                            gpui::PromptLevel::Warning,
+                            "打开大文件警告",
+                            Some(&message),
+                            &[gpui::PromptButton::ok("是"), gpui::PromptButton::cancel("否")],
+                            cx,
+                        )
+                    }) {
+                        Ok(prompt) => prompt,
+                        Err(error) => {
+                            eprintln!("batch search large file confirmation unavailable: {error}");
+                            break;
+                        }
+                    };
+                    if !matches!(prompt.await, Ok(0)) {
+                        continue;
+                    }
+                }
+                let load_path = path.clone();
+                let result = executor
+                    .spawn(async move {
+                        crate::files::DiskFile::load_byte_buffer_with_detect(&load_path, detect_encoding)
+                    })
+                    .await;
+                let step = match document_window.update(cx, |_, window, cx| {
+                    view.update(cx, |view, cx| {
                         let existing = view
                             .workspace
                             .buffers()
@@ -2156,31 +2352,43 @@ impl MatrixWindow {
                             })
                             .map(|buffer| buffer.id());
                         if let Some(id) = existing {
-                            opened_any |= view.activate_buffer(id, window, cx);
-                            continue;
+                            let activated = activate_in_batch(view, id, window, cx);
+                            cx.notify();
+                            return Ok(activated);
                         }
                         match result {
-                            Ok(Some((file, bytes))) => {
+                            Ok((file, bytes)) => {
                                 if !view.cancel_view_composition(window, cx) {
-                                    return;
+                                    return Err(format!("{}: could not cancel composition", path.display()));
                                 }
                                 match view.workspace.open_buffer_bytes(file, bytes) {
                                     Ok(_) => {
                                         view.reset_active_view(window, cx);
-                                        opened_any = true;
+                                        view.preferences_apply_large_file_open_policy(window, cx);
+                                        cx.notify();
+                                        Ok(true)
                                     }
-                                    Err(error) => {
-                                        errors.push(format!("{}: {error}", path.display()))
-                                    }
+                                    Err(error) => Err(format!("{}: {error}", path.display())),
                                 }
                             }
-                            Ok(None) => errors.push(format!(
-                                "{}: result document is no longer open",
-                                path.display()
-                            )),
-                            Err(error) => errors.push(format!("{}: {error}", path.display())),
+                            Err(error) => Err(format!("{}: {error}", path.display())),
                         }
+                    })
+                }) {
+                    Ok(Ok(step)) => step,
+                    Ok(Err(error)) | Err(error) => {
+                        eprintln!("open selected result paths could not reach its window: {error}");
+                        return;
                     }
+                };
+                match step {
+                    Ok(activated) => opened_any |= activated,
+                    Err(error) => errors.push(error),
+                }
+            }
+            match document_window.update(cx, |_, window, cx| {
+                view.update(cx, |view, cx| {
+                    view.file_busy = false;
                     if !opened_any {
                         view.files_search.results_focus.focus(window, cx);
                     }

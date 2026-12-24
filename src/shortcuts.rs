@@ -283,10 +283,14 @@ pub struct BindingSet {
     pub dual_modifiers: bool,
     overrides: BTreeMap<CommandKey, Vec<KeyCombo>>,
     document: Node,
+    baseline_document: Node,
 }
 
 impl Default for BindingSet {
-    fn default() -> Self { Self { shortcuts: Vec::new(), dual_modifiers: true, overrides: BTreeMap::new(), document: Node { name: "NotepadPlus".into(), ..Node::default() } } }
+    fn default() -> Self {
+        let document = Node { name: "NotepadPlus".into(), ..Node::default() };
+        Self { shortcuts: Vec::new(), dual_modifiers: true, overrides: BTreeMap::new(), baseline_document: document.clone(), document }
+    }
 }
 
 impl BindingSet {
@@ -300,7 +304,7 @@ impl BindingSet {
             Err(error) => return Err(error),
         };
         if document.name != "NotepadPlus" { return Err(invalid("shortcuts.xml requires NotepadPlus")); }
-        let mut set = Self { document, ..Self::default() };
+        let mut set = Self { baseline_document: document.clone(), document, ..Self::default() };
         let previous_sections = set.document.children.len();
         set.document.children.retain(|node| node.name != "UserDefinedCommands");
         let mut cleaned = set.document.children.len() != previous_sections;
@@ -434,17 +438,169 @@ impl BindingSet {
     fn save_locked(&self, store: &ConfigStore) -> io::Result<()> {
         let root = store.document_path(Path::new("settings.json"))?.parent().ok_or_else(|| invalid("Missing private configuration root"))?.to_path_buf();
         let path = root.join("shortcuts.xml");
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {},
+        let latest = match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => Some(read_xml(&path)?),
             Ok(_) => return Err(invalid("Private shortcuts.xml must be a regular file")),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {},
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
-        }
+        };
+        let to_write = match latest {
+            Some(mut disk) if disk != self.baseline_document => {
+                for section_name in ["InternalCommands", "PluginCommands", "ScintillaKeys", "Macros"] {
+                    let base_children = self.baseline_document.child(section_name).map(|node| node.children.as_slice()).unwrap_or(&[]);
+                    let local_children = self.document.child(section_name).map(|node| node.children.as_slice()).unwrap_or(&[]);
+                    if base_children == local_children {
+                        continue;
+                    }
+                    let disk_section = section_mut(&mut disk, section_name);
+                    if section_name == "Macros" {
+                        if local_children.len() < base_children.len() {
+                            let mut removed_indices = Vec::new();
+                            let mut local_cursor = 0;
+                            for (b_idx, base_node) in base_children.iter().enumerate() {
+                                if local_children.get(local_cursor) == Some(base_node) {
+                                    local_cursor += 1;
+                                } else {
+                                    removed_indices.push(b_idx);
+                                }
+                            }
+                            for idx in removed_indices.into_iter().rev() {
+                                if idx < disk_section.children.len() {
+                                    disk_section.children.remove(idx);
+                                }
+                            }
+                        } else {
+                            for (idx, local_node) in local_children.iter().enumerate() {
+                                if idx < base_children.len() {
+                                    if &base_children[idx] == local_node {
+                                        continue;
+                                    }
+                                    if idx < disk_section.children.len() {
+                                        disk_section.children[idx] = local_node.clone();
+                                    } else {
+                                        disk_section.children.push(local_node.clone());
+                                    }
+                                } else {
+                                    let name = local_node.attribute("name");
+                                    let start = base_children.len().min(disk_section.children.len());
+                                    if let Some(existing) = disk_section.children[start..]
+                                        .iter_mut()
+                                        .find(|node| node.name == local_node.name && node.attribute("name") == name)
+                                    {
+                                        *existing = local_node.clone();
+                                    } else {
+                                        disk_section.children.push(local_node.clone());
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    let base_keys = shortcut_section_identities(section_name, base_children);
+                    let local_keys = shortcut_section_identities(section_name, local_children);
+                    for (idx, removed) in base_children.iter().enumerate() {
+                        let key = &base_keys[idx];
+                        let still_present = match key {
+                            Some(key) => local_keys.iter().any(|candidate| candidate.as_ref() == Some(key)),
+                            None => local_children.contains(removed),
+                        };
+                        if !still_present {
+                            if let Some(key) = key {
+                                let disk_keys = shortcut_section_identities(section_name, &disk_section.children);
+                                let mut kept = Vec::with_capacity(disk_section.children.len());
+                                for (d_idx, node) in disk_section.children.drain(..).enumerate() {
+                                    if disk_keys[d_idx].as_ref() != Some(key) {
+                                        kept.push(node);
+                                    }
+                                }
+                                disk_section.children = kept.into();
+                            } else if let Some(pos) = disk_section.children.iter().position(|node| node == removed) {
+                                disk_section.children.remove(pos);
+                            }
+                        }
+                    }
+                    for (idx, added) in local_children.iter().enumerate() {
+                        let unchanged = match &local_keys[idx] {
+                            Some(key) => base_keys.iter().enumerate().any(|(b_idx, b_key)| b_key.as_ref() == Some(key) && &base_children[b_idx] == added),
+                            None => base_children.contains(added),
+                        };
+                        if unchanged { continue; }
+                        if let Some(key) = &local_keys[idx] {
+                            let disk_keys = shortcut_section_identities(section_name, &disk_section.children);
+                            let mut replaced = false;
+                            let mut kept = Vec::with_capacity(disk_section.children.len());
+                            for (d_idx, node) in disk_section.children.drain(..).enumerate() {
+                                if disk_keys[d_idx].as_ref() == Some(key) {
+                                    if !replaced {
+                                        kept.push(added.clone());
+                                        replaced = true;
+                                    }
+                                } else {
+                                    kept.push(node);
+                                }
+                            }
+                            if !replaced {
+                                kept.push(added.clone());
+                            }
+                            disk_section.children = kept.into();
+                        } else if !disk_section.children.contains(added) {
+                            disk_section.children.push(added.clone());
+                        }
+                    }
+                }
+                disk
+            }
+            _ => self.document.clone(),
+        };
         let mut temporary = tempfile::NamedTempFile::new_in(root)?;
-        temporary.write_all(self.document.xml().as_bytes())?;
+        temporary.write_all(to_write.xml().as_bytes())?;
         temporary.as_file().sync_all()?;
         temporary.persist(path).map_err(|error| error.error)?;
         Ok(())
+    }
+}
+
+fn shortcut_section_identities(section: &str, nodes: &[Node]) -> Vec<Option<(String, String, String)>> {
+    let mut macro_counts: BTreeMap<String, usize> = BTreeMap::new();
+    nodes
+        .iter()
+        .map(|node| {
+            if section == "Macros" && node.name == "Macro" {
+                let name = node.attribute("name")?.to_owned();
+                let count = macro_counts.entry(name.clone()).or_insert(0);
+                let ordinal = *count;
+                *count += 1;
+                Some(("Macro".into(), name, ordinal.to_string()))
+            } else {
+                shortcut_node_identity(section, node)
+            }
+        })
+        .collect()
+}
+
+fn shortcut_node_identity(section: &str, node: &Node) -> Option<(String, String, String)> {
+    match (section, node.name.as_str()) {
+        ("InternalCommands", "Shortcut") => Some((
+            "Shortcut".into(),
+            node.attribute("id")?.to_owned(),
+            node.attribute("nth").unwrap_or("0").to_owned(),
+        )),
+        ("PluginCommands", "PluginCommand") => Some((
+            "PluginCommand".into(),
+            module_name(node.attribute("moduleName")?),
+            node.attribute("internalID")?.to_owned(),
+        )),
+        ("ScintillaKeys", "ScintKey") => Some((
+            "ScintKey".into(),
+            node.attribute("ScintID")?.to_owned(),
+            node.attribute("menuCmdID")?.to_owned(),
+        )),
+        ("Macros", "Macro") => Some((
+            "Macro".into(),
+            node.attribute("name")?.to_owned(),
+            String::new(),
+        )),
+        _ => None,
     }
 }
 

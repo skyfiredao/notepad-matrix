@@ -451,6 +451,64 @@ impl TextField {
             .as_ref()
             .filter(|layout| layout.revision == self.state.display_revision())
     }
+    fn make_layout(&self, bounds: Bounds<Pixels>, window: &Window, cx: &App) -> FieldLayout {
+        let palette = self.effective_render_palette(cx);
+        let text = self.state.display_text();
+        let run = TextRun {
+            len: text.len(),
+            font: gpui::font(if !self.monospaced { dialog_font::font_family() } else { "Menlo".to_owned() }),
+            color: if palette.is_some() { rgb(self.text_colour(palette)).into() } else { window.text_style().color },
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let selected = self.state.selection().range();
+        let runs = if self.enabled && self.compact && self.focus.is_focused(window) && !selected.is_empty() {
+            Some(
+                [
+                    (0..selected.start.0, run.color),
+                    (selected.start.0..selected.end.0, rgb(0xffffff).into()),
+                    (selected.end.0..text.len(), run.color),
+                ]
+                .into_iter()
+                .filter(|(range, _)| !range.is_empty())
+                .map(|(range, color)| TextRun {
+                    len: range.len(),
+                    color,
+                    ..run.clone()
+                })
+                .collect::<Vec<_>>(),
+            )
+        } else {
+            None
+        };
+        let line = window.text_system().shape_line(
+            text.into(),
+            px(if self.compact { if self.render_palette.is_some() { 12. } else { 11. } } else { 13. }),
+            runs.as_deref().unwrap_or(std::slice::from_ref(&run)),
+            None,
+        );
+        let offset = match self.text_alignment {
+            gpui::TextAlign::Center if line.width() < bounds.size.width => (line.width() - bounds.size.width) / 2.,
+            gpui::TextAlign::Right if line.width() < bounds.size.width => (line.width() - bounds.size.width + px(1.)).min(px(0.)),
+            _ => {
+                let maximum = (line.width() - bounds.size.width + px(3.)).max(px(0.));
+                let mut offset = self.layout.as_ref().map_or(px(0.), |layout| layout.offset).clamp(px(0.), maximum);
+                let head = line.x_for_index(self.state.selection().head.0);
+                if head < offset { offset = head; }
+                else if head > offset + bounds.size.width - px(3.) {
+                    offset = (head - bounds.size.width + px(3.)).min(maximum);
+                }
+                offset.max(px(0.))
+            },
+        };
+        FieldLayout {
+            line,
+            bounds,
+            offset,
+            revision: self.state.display_revision(),
+        }
+    }
     fn byte_at(&self, position: Point<Pixels>) -> Option<ByteOffset> {
         let layout = self.current_layout()?;
         Some(ByteOffset(layout.line.closest_index_for_x(
@@ -588,7 +646,9 @@ impl Render for TextField {
                     let text = if search_field {
                         payload.text.split('\0').next().unwrap_or_default()
                     } else { &payload.text };
-                    if field.selector == "backup_retention.days" && text.chars().any(|ch| !ch.is_ascii_digit()) {
+                    if matches!(field.selector, "character-range-low" | "character-range-high"
+                        | "recent_files_limit" | "pref-history-custom-length" | "snapshot_backup_ms" | "pref-large-file-size" | "backup_retention.days")
+                        && text.chars().any(|ch| !ch.is_ascii_digit()) {
                         cx.stop_propagation();
                         return;
                     }
@@ -747,21 +807,23 @@ impl EntityInputHandler for TextField {
     fn bounds_for_range(
         &mut self,
         range: Range<usize>,
-        _: Bounds<Pixels>,
-        _: &mut Window,
-        _: &mut Context<Self>,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let bytes = editor_surface::byte_range(&self.state.display_snapshot(), range).ok()?;
-        let layout = self.current_layout()?;
-        Some(Bounds::from_corners(
-            point(
-                layout.bounds.left() - layout.offset + layout.line.x_for_index(bytes.start.0),
-                layout.bounds.top(),
-            ),
-            point(
-                layout.bounds.left() - layout.offset + layout.line.x_for_index(bytes.end.0),
-                layout.bounds.bottom(),
-            ),
+        let live;
+        let layout = if let Some(layout) = self.current_layout() {
+            layout
+        } else {
+            live = self.make_layout(bounds, window, cx);
+            &live
+        };
+        let x_start = layout.bounds.left() - layout.offset + layout.line.x_for_index(bytes.start.0);
+        let x_end = layout.bounds.left() - layout.offset + layout.line.x_for_index(bytes.end.0);
+        Some(Bounds::new(
+            point(x_start, layout.bounds.top()),
+            size((x_end - x_start).max(px(1.)), layout.bounds.size.height),
         ))
     }
     fn selection_bounds_for_range(
@@ -836,63 +898,7 @@ impl Element for FieldElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<FieldLayout> {
-        let field = self.field.read(cx);
-        let palette = field.effective_render_palette(cx);
-        let text = field.state.display_text();
-        let run = TextRun {
-            len: text.len(),
-            font: gpui::font(if !field.monospaced { dialog_font::font_family() } else { "Menlo".to_owned() }),
-            color: if palette.is_some() { rgb(field.text_colour(palette)).into() } else { window.text_style().color },
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        let selected = field.state.selection().range();
-        let runs = if field.enabled && field.compact && field.focus.is_focused(window) && !selected.is_empty() {
-            Some(
-                [
-                    (0..selected.start.0, run.color),
-                    (selected.start.0..selected.end.0, rgb(0xffffff).into()),
-                    (selected.end.0..text.len(), run.color),
-                ]
-                .into_iter()
-                .filter(|(range, _)| !range.is_empty())
-                .map(|(range, color)| TextRun {
-                    len: range.len(),
-                    color,
-                    ..run.clone()
-                })
-                .collect::<Vec<_>>(),
-            )
-        } else {
-            None
-        };
-        let line = window.text_system().shape_line(
-            text.into(),
-            px(if field.compact { if field.render_palette.is_some() { 12. } else { 11. } } else { 13. }),
-            runs.as_deref().unwrap_or(std::slice::from_ref(&run)),
-            None,
-        );
-        let offset = match field.text_alignment {
-            gpui::TextAlign::Center if line.width() < bounds.size.width => (line.width() - bounds.size.width) / 2.,
-            gpui::TextAlign::Right if line.width() < bounds.size.width => (line.width() - bounds.size.width + px(1.)).min(px(0.)),
-            _ => {
-                let maximum = (line.width() - bounds.size.width + px(3.)).max(px(0.));
-                let mut offset = field.current_layout().map_or(px(0.), |layout| layout.offset).clamp(px(0.), maximum);
-                let head = line.x_for_index(field.state.selection().head.0);
-                if head < offset { offset = head; }
-                else if head > offset + bounds.size.width - px(3.) {
-                    offset = (head - bounds.size.width + px(3.)).min(maximum);
-                }
-                offset.max(px(0.))
-            },
-        };
-        Some(FieldLayout {
-            line,
-            bounds,
-            offset,
-            revision: field.state.display_revision(),
-        })
+        Some(self.field.read(cx).make_layout(bounds, window, cx))
     }
     fn paint(
         &mut self,

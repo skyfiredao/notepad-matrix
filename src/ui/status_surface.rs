@@ -62,18 +62,44 @@ impl MatrixWindow {
             }
             result
         };
-        let snapshot = self.editor().display_byte_snapshot();
+        let snapshot = self.editor().document().byte_snapshot();
+        let tab_width = self.workspace.active_tab_width();
         let (size_text, position_text) =
-            match self.editor().source_selections().and_then(|selections| crate::status::measure_bytes(&snapshot, selections.primary().selection, 4)) {
+            match crate::status::measure_selections_bytes(&snapshot, &self.editor().selections(), tab_width) {
                 Ok(status) => {
-                    let selection = if status.selected_chars == 0 {
-                        format!("{}{}", localized("statusbar-Pos", "Pos: "), count(status.position))
-                    } else {
+                    let selection = if status.selection_count <= 1 && !status.is_rectangular {
+                        if status.selected_chars == 0 {
+                            format!("{}{}", localized("statusbar-Pos", "Pos: "), count(status.position))
+                        } else {
+                            format!(
+                                "{}{} | {}",
+                                localized("statusbar-Sel", "Sel: "),
+                                count(status.selected_chars),
+                                count(status.selected_lines)
+                            )
+                        }
+                    } else if status.is_rectangular {
+                        let op = if status.rect_uniform_width { " = " } else { " -> " };
                         format!(
-                            "{}{} | {}",
+                            "{}{}x{}{}{}",
                             localized("statusbar-Sel", "Sel: "),
-                            count(status.selected_chars),
+                            count(status.selection_count),
+                            count(status.rect_max_width),
+                            op,
+                            count(status.selected_chars)
+                        )
+                    } else {
+                        let lines_text = if status.selected_lines_truncated {
+                            "...".to_owned()
+                        } else {
                             count(status.selected_lines)
+                        };
+                        format!(
+                            "{} {} : {} | {}",
+                            localized("statusbar-Sel-number", "Sel"),
+                            count(status.selection_count),
+                            count(status.selected_chars),
+                            lines_text
                         )
                     };
                     (
@@ -91,11 +117,19 @@ impl MatrixWindow {
                 }
                 Err(error) => ("Status unavailable".into(), error.to_string()),
             };
-        let format = match self.workspace.active().format() {
-            crate::files::UnicodeFormat::Utf8(crate::files::Utf8Format::Plain) => "UTF-8",
-            crate::files::UnicodeFormat::Utf8(crate::files::Utf8Format::Bom) => "UTF-8-BOM",
-            crate::files::UnicodeFormat::Utf16LeBom => "UTF-16 LE BOM",
-            crate::files::UnicodeFormat::Utf16BeBom => "UTF-16 BE BOM",
+        let format = match self.workspace.active().byte_code_page() {
+            Some(crate::files::ByteFormatCodePage::Unspecified) => "ANSI",
+            Some(crate::files::ByteFormatCodePage::CodePage(codepage)) => crate::codepages::GROUPS
+                .iter()
+                .flat_map(|group| group.entries)
+                .find(|entry| entry.codepage == codepage)
+                .map_or("ANSI", |entry| entry.label),
+            None => match self.workspace.active().format() {
+                crate::files::UnicodeFormat::Utf8(crate::files::Utf8Format::Plain) => "UTF-8",
+                crate::files::UnicodeFormat::Utf8(crate::files::Utf8Format::Bom) => "UTF-8-BOM",
+                crate::files::UnicodeFormat::Utf16LeBom => "UTF-16 LE BOM",
+                crate::files::UnicodeFormat::Utf16BeBom => "UTF-16 BE BOM",
+            },
         };
         let eol = match self.editor().line_ending() {
             crate::input::LineEnding::CrLf => "Windows (CR LF)",
@@ -130,20 +164,29 @@ impl MatrixWindow {
                         "Double-click to open"
                     })
                 })
-                .flex_shrink_0()
                 .h_full()
                 .flex()
                 .items_center()
                 .overflow_hidden()
                 .px(px(2.))
                 .when(id == "status-language", |panel| {
-                    panel.flex_basis(px(0.)).flex_grow(1.).min_w(px(0.))
+                    panel.flex_grow(1.).flex_shrink(1.).flex_basis(px(120.)).min_w(px(40.))
                 })
-                .when(id == "status-document-size", |panel| panel.w(px(220.)))
-                .when(id == "status-position", |panel| panel.w(px(260.)))
-                .when(id == "status-eol", |panel| panel.w(px(110.)))
-                .when(id == "status-encoding", |panel| panel.w(px(120.)))
-                .when(id == "status-insert-mode", |panel| panel.w(px(45.)))
+                .when(id == "status-document-size", |panel| {
+                    panel.flex_shrink(1.).flex_basis(px(220.)).max_w(px(220.)).min_w(px(48.))
+                })
+                .when(id == "status-position", |panel| {
+                    panel.flex_shrink(1.).flex_basis(px(260.)).max_w(px(260.)).min_w(px(48.))
+                })
+                .when(id == "status-eol", |panel| {
+                    panel.flex_shrink(1.).flex_basis(px(110.)).max_w(px(110.)).min_w(px(36.))
+                })
+                .when(id == "status-encoding", |panel| {
+                    panel.flex_shrink(1.).flex_basis(px(120.)).max_w(px(120.)).min_w(px(40.))
+                })
+                .when(id == "status-insert-mode", |panel| {
+                    panel.flex_shrink(1.).flex_basis(px(45.)).max_w(px(45.)).min_w(px(32.))
+                })
                 .border_l_1()
                 .border_color(rgb(if self.dark { 0x646464 } else { 0xa0a0a0 }))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -170,17 +213,17 @@ impl MatrixWindow {
                         cx.stop_propagation();
                     }),
                 )
-                .child(text)
+                .child(div().w_full().overflow_hidden().whitespace_nowrap().text_ellipsis().child(text))
         };
         div()
             .id("status-bar")
             .debug_selector(|| "status-bar".into())
             .role(Role::Status)
             .aria_label("Status bar")
+            .w_full()
             .h(px(24.))
             .flex_shrink_0()
             .flex()
-            .justify_end()
             .items_center()
             .overflow_hidden()
             .text_size(px(13.))
@@ -190,8 +233,20 @@ impl MatrixWindow {
             .border_color(rgb(if self.dark { 0x646464 } else { 0xa0a0a0 }))
             .child(panel(
                 "status-language",
-                self.workspace.active().language().description().into(),
-                self.workspace.active().language().description().into(),
+                match self.workspace.active().language() {
+                    crate::syntax::Language::UserDefined(id) => match self.udl.registry.definition(id) {
+                        Some(definition) => format!("User Defined language file - {}", definition.name),
+                        None => "User Defined file".into(),
+                    },
+                    other => other.description().into(),
+                },
+                match self.workspace.active().language() {
+                    crate::syntax::Language::UserDefined(id) => match self.udl.registry.definition(id) {
+                        Some(definition) => format!("User Defined language file - {}", definition.name),
+                        None => "User Defined file".into(),
+                    },
+                    other => other.description().into(),
+                },
                 Some(Box::new(OpenLanguageMenu)),
             ))
             .child(panel(

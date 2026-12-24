@@ -398,10 +398,50 @@ impl ConnectionState {
     }
 
     fn send(&mut self, bytes: Vec<u8>) {
-        if bytes.is_empty() { return; }
+        self.send_with_trailer(bytes, &[]);
+    }
+
+    fn send_with_trailer(&mut self, bytes: Vec<u8>, trailer: &[u8]) {
+        const MAX_PENDING_INPUT_BYTES: usize = 1024 * 1024;
+        if bytes.is_empty() && trailer.is_empty() { return; }
         if self.session.is_none() { return; }
-        self.pending_input.extend(bytes.chunks(65_536).map(<[u8]>::to_vec));
         self.flush();
+        let mut sent_any = false;
+        for chunk in bytes.chunks(65_536) {
+            if self.pending_input.is_empty() && self.pending_resize.is_none() {
+                if let Some(session) = &self.session {
+                    match session.input(chunk.to_vec()) {
+                        Ok(()) => { sent_any = true; continue; }
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(error) => { self.status = error.to_string(); return; }
+                    }
+                }
+            }
+            let queued: usize = self.pending_input.iter().map(Vec::len).sum();
+            if queued.saturating_add(chunk.len()).saturating_add(trailer.len()) > MAX_PENDING_INPUT_BYTES {
+                self.status = "Terminal send queue full; input truncated".into();
+                break;
+            }
+            self.pending_input.push_back(chunk.to_vec());
+            sent_any = true;
+            self.flush();
+        }
+        if !trailer.is_empty() && (sent_any || bytes.is_empty()) {
+            if self.pending_input.is_empty() && self.pending_resize.is_none() {
+                if let Some(session) = &self.session {
+                    match session.input(trailer.to_vec()) {
+                        Ok(()) => return,
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(error) => { self.status = error.to_string(); return; }
+                    }
+                }
+            }
+            let queued: usize = self.pending_input.iter().map(Vec::len).sum();
+            if queued.saturating_add(trailer.len()) <= MAX_PENDING_INPUT_BYTES {
+                self.pending_input.push_back(trailer.to_vec());
+                self.flush();
+            }
+        }
     }
 
     fn flush(&mut self) {
@@ -573,15 +613,16 @@ impl ConnectionState {
     fn paste(&mut self, cx: &mut App) {
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else { return; };
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
-        let bytes = if self.parser.screen().bracketed_paste() {
-            let text = text.replace('\x1b', "");
-            format!("\x1b[200~{text}\x1b[201~").into_bytes()
-        } else { text.replace('\n', "\r").into_bytes() };
         self.parser.screen_mut().set_scrollback(0);
         self.selection = None;
         self.selecting = false;
         self.copy_on_release = false;
-        self.send(bytes);
+        if self.parser.screen().bracketed_paste() {
+            let text = text.replace('\x1b', "");
+            self.send_with_trailer(format!("\x1b[200~{text}").into_bytes(), b"\x1b[201~");
+        } else {
+            self.send(text.replace('\n', "\r").into_bytes());
+        }
     }
 }
 
@@ -766,7 +807,7 @@ impl MatrixWindow {
         } else if modifiers.shift && !modifiers.control && !modifiers.alt && matches!(key.key.as_str(), "pageup" | "pagedown") {
             let rows = self.ssh_terminal.parser.screen().size().0.get() as isize;
             self.ssh_terminal.scroll(if key.key == "pageup" { rows } else { -rows });
-        } else if key.key == "f5" {
+        } else if key.key == "f5" && !modifiers.shift && !modifiers.control && !modifiers.alt && !modifiers.platform {
             self.open_terminal(window, cx);
         } else {
             let composing = self.ssh_terminal.input.read(cx).marked.is_some();

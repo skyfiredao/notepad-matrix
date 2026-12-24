@@ -175,7 +175,7 @@ fn localize_context_menu(xml: &str, filename: &str, definitions: &[crate::menu::
             }
         }
     }
-    Ok(crate::context_menu::ContextMenu::from_document(document)?.entries(definitions))
+    Ok(crate::context_menu::ContextMenu::from_document(document)?.entries_for_locale(definitions, filename))
 }
 
 impl MatrixWindow {

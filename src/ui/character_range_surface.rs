@@ -70,14 +70,10 @@ impl MatrixWindow {
                 .low
                 .read(cx)
                 .text()
-                .trim_start_matches(' ')
-                .chars()
-                .take_while(char::is_ascii_digit)
-                .collect::<String>()
+                .trim()
                 .parse::<u8>()
                 .ok()
-                .zip(self.character_range.high.read(cx).text().trim_start_matches(' ').chars()
-                    .take_while(char::is_ascii_digit).collect::<String>().parse::<u8>().ok()),
+                .zip(self.character_range.high.read(cx).text().trim().parse::<u8>().ok()),
         };
         let Some((low, high)) = limits.filter(|(low, high)| low <= high) else {
             let locale = self.native_locale();

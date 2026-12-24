@@ -68,6 +68,39 @@ pub enum UnicodeFormat {
     Utf16BeBom,
 }
 
+impl UnicodeFormat {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Utf8(Utf8Format::Plain) => "utf8",
+            Self::Utf8(Utf8Format::Bom) => "utf8-bom",
+            Self::Utf16LeBom => "utf16-le",
+            Self::Utf16BeBom => "utf16-be",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "utf8" => Some(Self::Utf8(Utf8Format::Plain)),
+            "utf8-bom" => Some(Self::Utf8(Utf8Format::Bom)),
+            "utf16-le" => Some(Self::Utf16LeBom),
+            "utf16-be" => Some(Self::Utf16BeBom),
+            _ => None,
+        }
+    }
+
+    pub fn from_value(value: &serde_json::Value) -> io::Result<Option<Self>> {
+        if value.is_null() {
+            return Ok(None);
+        }
+        let key = value
+            .as_str()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unicode format must be a string"))?;
+        Self::from_key(key)
+            .map(Some)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unknown unicode format"))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ByteFormatCodePage {
     Unspecified,
@@ -169,7 +202,8 @@ fn transcode_codepage(bytes: &[u8], from: u32, to: u32) -> io::Result<Vec<u8>> {
         };
         let mut result = vec![0u8;capacity_usize];
         let mut used = 0isize;
-        let converted = CFStringGetBytes(text,CFRange { location:0,length:characters },output_encoding,b'?',0,result.as_mut_ptr(),capacity,&mut used);
+        let loss_byte = if to == 65001 { b'?' } else { 0 };
+        let converted = CFStringGetBytes(text,CFRange { location:0,length:characters },output_encoding,loss_byte,0,result.as_mut_ptr(),capacity,&mut used);
         CFRelease(text);
         if converted != characters { return Err(io::Error::other(format!("text cannot be represented in codepage {to}"))); }
         let used = usize::try_from(used).map_err(io::Error::other)?;
@@ -289,12 +323,15 @@ pub struct DiskFile {
     _access: Option<Arc<crate::file_access::AccessGuard>>,
     bytes: Arc<[u8]>,
     format: UnicodeFormat,
+    explicit_unicode: bool,
     read_only: bool,
     original_modified: Option<SystemTime>,
     externally_deleted: bool,
     byte_code_page: Option<ByteFormatCodePage>,
     #[cfg(unix)]
     identity: (u64, u64),
+    #[cfg(unix)]
+    saved_write_bits: Option<u32>,
 }
 
 impl DiskFile {
@@ -305,12 +342,15 @@ impl DiskFile {
             _access: None,
             bytes: Arc::from([]),
             format: UnicodeFormat::Utf8(Utf8Format::Plain),
+            explicit_unicode: false,
             read_only: true,
             original_modified: None,
             externally_deleted: false,
             byte_code_page: None,
             #[cfg(unix)]
             identity: (0,0),
+            #[cfg(unix)]
+            saved_write_bits: None,
         })
     }
 
@@ -367,6 +407,13 @@ impl DiskFile {
         self.read_only
     }
 
+    pub(crate) fn inherit_saved_write_bits(&mut self, previous: &Self) {
+        #[cfg(unix)]
+        if self.saved_write_bits.is_none() && self.read_only && self.identity == previous.identity {
+            self.saved_write_bits = previous.saved_write_bits;
+        }
+    }
+
     #[cfg(unix)]
     pub fn toggle_read_only_attribute(&mut self) -> io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
@@ -379,8 +426,10 @@ impl DiskFile {
         let mode = metadata.permissions().mode();
         let read_only = mode & 0o222 == 0;
         let next = if read_only {
-            mode | 0o200
+            let restore = self.saved_write_bits.take().filter(|&bits| bits != 0).unwrap_or(0o200);
+            mode | restore
         } else {
+            self.saved_write_bits = Some(mode & 0o222);
             mode & !0o222
         };
         file.set_permissions(fs::Permissions::from_mode(next))?;
@@ -398,6 +447,10 @@ impl DiskFile {
 
     pub fn format(&self) -> UnicodeFormat {
         self.format
+    }
+
+    pub fn explicit_unicode_format(&self) -> Option<UnicodeFormat> {
+        self.explicit_unicode.then_some(self.format)
     }
 
     pub(crate) fn observe_original_timestamp(&mut self) -> io::Result<Option<bool>> {
@@ -418,6 +471,7 @@ impl DiskFile {
             "read_only": self.read_only,
             "original_modified": self.original_modified.map(encode_modification_time),
             "codepage": self.byte_code_page.map(ByteFormatCodePage::value),
+            "unicode_format": self.explicit_unicode_format().map(UnicodeFormat::key),
         });
         #[cfg(unix)]
         {
@@ -447,12 +501,22 @@ impl DiskFile {
             .get("read_only")
             .and_then(serde_json::Value::as_bool)
             .ok_or_else(invalid)?;
-        let format = UnicodeFormat::detect(&bytes);
+        let detected_format = UnicodeFormat::detect(&bytes);
+        let requested_unicode = UnicodeFormat::from_value(&state["unicode_format"])?;
+        let (format, explicit_unicode) = if detected_format == UnicodeFormat::Utf8(Utf8Format::Plain)
+            && let Some(target) = requested_unicode
+            && target != UnicodeFormat::Utf8(Utf8Format::Plain)
+        {
+            (target, true)
+        } else {
+            (detected_format, false)
+        };
         let file = Self {
             path,
             _access: access,
             bytes: bytes.into(),
             format,
+            explicit_unicode,
             read_only,
             original_modified: decode_modification_time(
                 state
@@ -472,9 +536,11 @@ impl DiskFile {
                     .and_then(serde_json::Value::as_u64)
                     .ok_or_else(invalid)?,
             ),
+            #[cfg(unix)]
+            saved_write_bits: None,
         };
         let raw_baseline = raw_utf8 && file.byte_code_page.is_none()
-            && file.format == UnicodeFormat::Utf8(Utf8Format::Plain);
+            && matches!(file.format, UnicodeFormat::Utf8(_));
         if !raw_baseline && file.byte_code_page != Some(ByteFormatCodePage::Unspecified) { file.decode_text()?; }
         Ok(file)
     }
@@ -560,12 +626,15 @@ impl DiskFile {
             _access: Some(Arc::new(_access)),
             bytes: bytes.into(),
             format,
+            explicit_unicode: false,
             read_only: saved.permissions().readonly(),
             original_modified: Some(saved.modified()?),
             externally_deleted: false,
             byte_code_page: codepage,
             #[cfg(unix)]
             identity: (saved.dev(), saved.ino()),
+            #[cfg(unix)]
+            saved_write_bits: None,
         })
     }
 
@@ -607,9 +676,22 @@ impl DiskFile {
     }
 
     pub fn load_selected_encoding(path: &Path, codepage: Option<ByteFormatCodePage>) -> io::Result<(Self, crate::byte_buffer::ByteBuffer)> {
+        Self::load_selected_encoding_with_format(path, None, codepage)
+    }
+
+    pub fn load_selected_encoding_with_format(
+        path: &Path,
+        requested_unicode: Option<UnicodeFormat>,
+        codepage: Option<ByteFormatCodePage>,
+    ) -> io::Result<(Self, crate::byte_buffer::ByteBuffer)> {
         let mut file = Self::capture(path)?;
         if file.format == UnicodeFormat::Utf8(Utf8Format::Plain) {
-            file.byte_code_page = codepage;
+            if let Some(codepage) = codepage {
+                file.byte_code_page = Some(codepage);
+            } else if let Some(target) = requested_unicode {
+                file.format = target;
+                file.explicit_unicode = target != UnicodeFormat::Utf8(Utf8Format::Plain);
+            }
         }
         let buffer = file.editor_buffer()?;
         Ok((file, buffer))
@@ -627,6 +709,17 @@ impl DiskFile {
         Ok((file, buffer))
     }
 
+    pub fn load_byte_buffer_with_detect(path: &Path, detect_encoding: bool) -> io::Result<(Self, crate::byte_buffer::ByteBuffer)> {
+        let mut file = Self::capture(path)?;
+        if detect_encoding && file.format == UnicodeFormat::Utf8(Utf8Format::Plain) {
+            if let Some(codepage) = detect_native_codepage(&file.bytes)? {
+                file.byte_code_page = Some(ByteFormatCodePage::CodePage(codepage));
+            }
+        }
+        let buffer = file.editor_buffer()?;
+        Ok((file, buffer))
+    }
+
     fn decode_text(&self) -> io::Result<String> {
         if let Some(codepage) = self.byte_code_page { return codepage.decode(&self.bytes); }
         String::from_utf8(self.decoded_bytes())
@@ -634,7 +727,7 @@ impl DiskFile {
     }
 
     pub fn decoded_bytes(&self) -> Vec<u8> {
-        let content = &self.bytes[self.format.bom().len()..];
+        let content = self.bytes.strip_prefix(self.format.bom()).unwrap_or(&self.bytes);
         match self.format {
             UnicodeFormat::Utf8(_) => content.to_vec(),
             UnicodeFormat::Utf16LeBom | UnicodeFormat::Utf16BeBom => {
@@ -648,7 +741,8 @@ impl DiskFile {
         let (bytes, start): (Arc<[u8]>, usize) = match self.byte_code_page {
             Some(ByteFormatCodePage::CodePage(_)) => (self.decode_text()?.into_bytes().into(), 0),
             _ if matches!(self.format, UnicodeFormat::Utf8(_)) => {
-                (self.bytes.clone(), self.format.bom().len())
+                let start = if self.bytes.starts_with(self.format.bom()) { self.format.bom().len() } else { 0 };
+                (self.bytes.clone(), start)
             }
             _ => (self.decoded_bytes().into(), 0),
         };
@@ -695,12 +789,15 @@ impl DiskFile {
             _access: Some(Arc::new(_access)),
             bytes: bytes.into(),
             format,
+            explicit_unicode: false,
             read_only: after.permissions().readonly(),
             original_modified: Some(after.modified()?),
             externally_deleted: false,
             byte_code_page: None,
             #[cfg(unix)]
             identity: (after.dev(), after.ino()),
+            #[cfg(unix)]
+            saved_write_bits: None,
         })
     }
 
@@ -791,10 +888,31 @@ impl DiskFile {
         let access = Arc::new(crate::file_access::directory(self.path.parent().unwrap_or_else(|| Path::new(".")))?);
         if self.externally_deleted {
             let bytes = encode()?;
-            let mut output = fs::OpenOptions::new().write(true).create_new(true).open(&self.path)?;
+            let parent = self.path.parent().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "document has no parent directory",
+                )
+            })?;
+            #[cfg(unix)]
+            use std::os::unix::fs::PermissionsExt;
+            let mut staging = tempfile::Builder::new();
+            staging.prefix(".notepad-matrix-save-");
+            #[cfg(unix)]
+            staging.permissions(fs::Permissions::from_mode(0o700));
+            let staging = staging.tempdir_in(parent)?;
+            #[cfg(unix)]
+            fs::set_permissions(staging.path(), fs::Permissions::from_mode(0o700))?;
+            let mut output = tempfile::Builder::new();
+            #[cfg(unix)]
+            output.permissions(fs::Permissions::from_mode(0o666));
+            let mut output = output.tempfile_in(staging.path())?;
             output.write_all(&bytes)?;
-            output.sync_all()?;
-            return self.saved_baseline(bytes,format,output.metadata()?,access);
+            output.as_file().sync_all()?;
+            let file = output
+                .persist_noclobber(&self.path)
+                .map_err(|error| error.error)?;
+            return self.saved_baseline(bytes, format, file.metadata()?, access);
         }
         let metadata = self.check_current()?;
         let bytes = encode()?;
@@ -813,6 +931,8 @@ impl DiskFile {
             .tempfile_in(parent)?;
         output.write_all(&bytes)?;
         output.as_file().set_permissions(metadata.permissions())?;
+        #[cfg(all(target_os = "macos", feature = "native-ui"))]
+        copy_xattrs(&self.path, output.path());
         output.as_file().sync_all()?;
         let current = self.check_current()?;
         #[cfg(unix)]
@@ -844,9 +964,18 @@ impl DiskFile {
         }
         self.check_current()?;
         output.seek(SeekFrom::Start(0))?;
-        output.set_len(0)?;
-        output.write_all(&bytes)?;
-        output.sync_all()?;
+        if let Err(error) = output
+            .write_all(&bytes)
+            .and_then(|()| output.set_len(bytes.len() as u64))
+            .and_then(|()| output.sync_all())
+        {
+            let _ = output
+                .seek(SeekFrom::Start(0))
+                .and_then(|_| output.write_all(&observed))
+                .and_then(|()| output.set_len(observed.len() as u64))
+                .and_then(|()| output.sync_all());
+            return Err(error);
+        }
         self.saved_baseline(bytes, format, output.metadata()?, access)
     }
 
@@ -862,12 +991,53 @@ impl DiskFile {
             _access: Some(access),
             bytes: bytes.into(),
             format,
+            explicit_unicode: false,
             read_only: saved.permissions().readonly(),
             original_modified: Some(saved.modified()?),
             externally_deleted: false,
             byte_code_page: self.byte_code_page,
             #[cfg(unix)]
             identity: (saved.dev(), saved.ino()),
+            #[cfg(unix)]
+            saved_write_bits: self.saved_write_bits,
         })
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "native-ui"))]
+fn copy_xattrs(source: &Path, target: &Path) {
+    use std::ffi::CString;
+    let Ok(src) = CString::new(source.as_os_str().as_encoded_bytes()) else {
+        return;
+    };
+    let Ok(dst) = CString::new(target.as_os_str().as_encoded_bytes()) else {
+        return;
+    };
+    unsafe {
+        let size = libc::listxattr(src.as_ptr(), std::ptr::null_mut(), 0, 0);
+        if size <= 0 {
+            return;
+        }
+        let mut names = vec![0u8; size as usize];
+        let size = libc::listxattr(src.as_ptr(), names.as_mut_ptr().cast(), names.len(), 0);
+        if size <= 0 {
+            return;
+        }
+        names.truncate(size as usize);
+        for name in names.split(|&byte| byte == 0).filter(|name| !name.is_empty()) {
+            let Ok(attr) = CString::new(name) else {
+                continue;
+            };
+            let len = libc::getxattr(src.as_ptr(), attr.as_ptr(), std::ptr::null_mut(), 0, 0, 0);
+            if len < 0 {
+                continue;
+            }
+            let mut value = vec![0u8; len as usize];
+            let len = libc::getxattr(src.as_ptr(), attr.as_ptr(), value.as_mut_ptr().cast(), value.len(), 0, 0);
+            if len < 0 {
+                continue;
+            }
+            let _ = libc::setxattr(dst.as_ptr(), attr.as_ptr(), value.as_ptr().cast(), len as usize, 0, 0);
+        }
     }
 }

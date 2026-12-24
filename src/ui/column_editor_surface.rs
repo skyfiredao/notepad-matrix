@@ -301,10 +301,11 @@ impl MatrixWindow {
         let text = String::from_utf16_lossy(&text.encode_utf16().take(1023).collect::<Vec<_>>());
         if numbers.is_none() && text.is_empty() { return; }
         self.dismiss_floating(floating_windows::DialogKind::ColumnEditor, window, cx);
+        let tab_width = self.workspace.active_tab_width();
         self.editor_mut().begin_undo_action();
         let result = if let Some(options) = numbers {
-            self.editor_mut().column_numbers(options, 4)
-        } else { self.editor_mut().column_text(&text, 4) };
+            self.editor_mut().column_numbers(options, tab_width)
+        } else { self.editor_mut().column_text(&text, tab_width) };
         self.editor_mut().end_undo_action();
         self.editor_changed(result, window, cx);
     }

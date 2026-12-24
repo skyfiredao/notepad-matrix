@@ -585,12 +585,11 @@ fn integer_compare(a: &[u16], b: &[u16]) -> std::cmp::Ordering {
 }
 
 fn tab_to_spaces(text: &[u8], width: usize, caret: usize) -> (Vec<u8>, usize, bool) {
-    let source = &text[..text.iter().position(|byte| *byte == 0).unwrap_or(text.len())];
-    if !source.contains(&b'\t') { return (text.to_vec(), 0, false); }
+    if !text.contains(&b'\t') { return (text.to_vec(), caret.min(text.len()), false); }
     let mut result = Vec::new();
     let mut column = 0;
     let mut position = 0;
-    for (at, &c) in source.iter().enumerate() {
+    for (at, &c) in text.iter().enumerate() {
         if c == b'\t' {
             let n = width - column % width;
             result.extend(std::iter::repeat_n(b' ', n));
@@ -699,17 +698,29 @@ fn simple_case(c: char, upper: bool) -> char {
     }
 }
 
-fn convert_case(text: &str, case: Case, _seed: u64) -> String {
+struct CaseState {
+    new_sentence: bool,
+    cr: bool,
+    lf: bool,
+    previous: Option<char>,
+    prev_prev: Option<char>,
+}
+
+impl Default for CaseState {
+    fn default() -> Self {
+        Self { new_sentence: true, cr: false, lf: false, previous: None, prev_prev: None }
+    }
+}
+
+fn convert_case_chunk(text: &str, case: Case, state: &mut CaseState, followed_by_invalid: bool) -> String {
     let mut chars: Vec<char> = text.chars().collect();
-    let mut new_sentence = true;
-    let mut cr = false;
-    let mut lf = false;
     for i in 0..chars.len() {
         let c = chars[i];
         let alpha = win_alpha(c);
-        let previous = i.checked_sub(1).map(|p| chars[p]);
+        let previous = state.previous;
+        let prev_prev = state.prev_prev;
         let next = chars.get(i + 1).copied();
-        chars[i] = match case {
+        let converted = match case {
             Case::Upper => simple_case(c, true),
             Case::Lower => simple_case(c, false),
             Case::Invert => simple_case(c, c.is_lowercase()),
@@ -717,9 +728,8 @@ fn convert_case(text: &str, case: Case, _seed: u64) -> String {
                 simple_case(c, random_case_upper())
             }
             Case::ProperForce | Case::ProperBlend if alpha => {
-                let apostrophe = i >= 2
-                    && matches!(chars[i - 1], '\'' | '\u{2019}' | '\u{2018}')
-                    && win_alphanumeric(chars[i - 2]);
+                let apostrophe = previous.is_some_and(|p| matches!(p, '\'' | '\u{2019}' | '\u{2018}'))
+                    && prev_prev.is_some_and(win_alphanumeric);
                 if !apostrophe && previous.is_none_or(|p| !win_alphanumeric(p)) {
                     simple_case(c, true)
                 } else if case == Case::ProperForce {
@@ -730,16 +740,16 @@ fn convert_case(text: &str, case: Case, _seed: u64) -> String {
             }
             Case::SentenceForce | Case::SentenceBlend => {
                 if alpha {
-                    let mut converted = if new_sentence {
+                    let mut converted = if state.new_sentence {
                         simple_case(c, true)
                     } else if case == Case::SentenceForce {
                         simple_case(c, false)
                     } else {
                         c
                     };
-                    new_sentence = false;
-                    cr = false;
-                    lf = false;
+                    state.new_sentence = false;
+                    state.cr = false;
+                    state.lf = false;
                     if converted == 'i'
                         && previous.is_some_and(|p| crt_space(p) || matches!(p, '(' | '"'))
                         && next.is_some_and(|n| crt_space(n) || n == '\'')
@@ -749,18 +759,21 @@ fn convert_case(text: &str, case: Case, _seed: u64) -> String {
                     converted
                 } else {
                     if matches!(c, '.' | '!' | '?') {
-                        new_sentence = next.is_some_and(|n| !win_alphanumeric(n));
+                        state.new_sentence = match next {
+                            Some(n) => !win_alphanumeric(n),
+                            None => followed_by_invalid,
+                        };
                     } else if c == '\r' {
-                        if cr {
-                            new_sentence = true;
+                        if state.cr {
+                            state.new_sentence = true;
                         } else {
-                            cr = true;
+                            state.cr = true;
                         }
                     } else if c == '\n' {
-                        if lf {
-                            new_sentence = true;
+                        if state.lf {
+                            state.new_sentence = true;
                         } else {
-                            lf = true;
+                            state.lf = true;
                         }
                     }
                     c
@@ -768,8 +781,38 @@ fn convert_case(text: &str, case: Case, _seed: u64) -> String {
             }
             _ => c,
         };
+        state.prev_prev = state.previous;
+        state.previous = Some(converted);
+        chars[i] = converted;
     }
     chars.into_iter().collect()
+}
+
+pub(crate) fn convert_case_bytes(raw: &[u8], case: Case, _seed: u64) -> Vec<u8> {
+    let mut state = CaseState::default();
+    let mut converted = Vec::with_capacity(raw.len());
+    let mut slice = raw;
+    while !slice.is_empty() {
+        match std::str::from_utf8(slice) {
+            Ok(valid) => {
+                converted.extend_from_slice(convert_case_chunk(valid, case, &mut state, false).as_bytes());
+                break;
+            }
+            Err(error) => {
+                let valid_len = error.valid_up_to();
+                if valid_len > 0 {
+                    let valid = std::str::from_utf8(&slice[..valid_len]).unwrap_or_default();
+                    converted.extend_from_slice(convert_case_chunk(valid, case, &mut state, true).as_bytes());
+                }
+                let invalid_len = error.error_len().unwrap_or(slice.len() - valid_len);
+                converted.extend_from_slice(&slice[valid_len..valid_len + invalid_len]);
+                state.prev_prev = state.previous;
+                state.previous = None;
+                slice = &slice[valid_len + invalid_len..];
+            }
+        }
+    }
+    converted
 }
 
 fn random_case_upper() -> bool {

@@ -15,7 +15,7 @@ mod print_layout;
 #[path = "print_measure.rs"]
 mod print_measure;
 
-use print_layout::{PrintGeometry, PrintPageIndex, PrintRun, print_language_has_styles, print_unit_is_representation, print_unit_text};
+use print_layout::{PrintGeometry, PrintPageIndex, PrintRun, line_number_sample, print_language_has_styles, print_unit_is_representation, print_unit_text};
 use print_measure::{PrintFontSpec, PrintMeasure, PrintStyleSpan};
 
 enum PrintSyntax {
@@ -26,8 +26,8 @@ enum PrintSyntax {
 
 struct PrintSnapshot {
     bytes: crate::byte_buffer::ByteBuffer,
-    range: std::ops::Range<usize>,
-    first_line: usize,
+    selection: Option<(std::ops::Range<usize>, usize)>,
+    max_line: usize,
     title: String,
     profile: crate::syntax::StyleAppearance,
     controls: crate::syntax::StyleAppearance,
@@ -42,8 +42,7 @@ struct PrintSnapshot {
 
 struct PrintDocument {
     bytes: crate::byte_buffer::ByteBuffer,
-    range: std::ops::Range<usize>,
-    first_line: usize,
+    selection: Option<(std::ops::Range<usize>, usize)>,
     fonts: Vec<PrintFontSpec>,
     style_fonts: Vec<usize>,
     style_remap: Vec<usize>,
@@ -56,9 +55,9 @@ impl PrintDocument {
         PrintMeasure::from_specs(&self.fonts, self.style_fonts.clone(), self.style_remap.clone(), self.spans.clone(), self.control_font)
     }
 
-    fn paginate(&self, geometry: PrintGeometry, cancelled: &AtomicBool) -> io::Result<Arc<PrintPageIndex>> {
+    fn paginate(&self, range: std::ops::Range<usize>, first_line: usize, geometry: PrintGeometry, cancelled: &AtomicBool) -> io::Result<Arc<PrintPageIndex>> {
         let mut metrics = self.metrics()?;
-        PrintPageIndex::build_cancellable(&self.bytes, self.range.clone(), self.first_line, geometry,
+        PrintPageIndex::build_cancellable(&self.bytes, range, first_line, geometry,
             &mut metrics, cancelled).map(Arc::new)
     }
 }
@@ -72,6 +71,8 @@ struct PrintNativeStyle {
 }
 
 struct PrintPending {
+    range: std::ops::Range<usize>,
+    first_line: usize,
     geometry: PrintGeometry,
     result: mpsc::Receiver<io::Result<Arc<PrintPageIndex>>>,
     cancelled: Arc<AtomicBool>,
@@ -90,6 +91,7 @@ struct PrintState {
     space_width: f64,
     tab_size: usize,
     settings: serde_json::Value,
+    dates: [String; 3],
     headers: [String; 3],
     footers: [String; 3],
     header_attributes: Retained<AnyObject>,
@@ -177,14 +179,32 @@ fn print_margins(info: &NSPrintInfo, settings: &serde_json::Value) {
 }
 
 impl PrintState {
+    fn active_range(&self, info: &NSPrintInfo) -> (std::ops::Range<usize>, usize) {
+        let selection_only: Bool = unsafe { msg_send![info, isSelectionOnly] };
+        if selection_only.as_bool() {
+            if let Some((range, first_line)) = &self.document.selection {
+                return (range.clone(), *first_line);
+            }
+        }
+        (0..self.document.bytes.len(), 1)
+    }
+
     fn geometry(&self, info: &NSPrintInfo) -> io::Result<PrintGeometry> {
         print_margins(info, &self.settings);
         let width = info.paperSize().width - info.leftMargin() - info.rightMargin();
         let height = info.paperSize().height - info.topMargin() - info.bottomMargin();
         if width <= 0. || height <= 0. { return Err(io::Error::other("print margins exceed the paper size")); }
-        let inset = self.footer_height * 1.5;
-        let top = inset + if self.headers.iter().any(|text| !text.is_empty()) { self.header_height * 1.5 } else { 0. };
-        let bottom = (height - inset - if self.footers.iter().any(|text| !text.is_empty()) { self.footer_height * 1.5 } else { 0. }).max(top + self.line_height);
+        let has_header = self.headers.iter().any(|text| !text.is_empty());
+        let has_footer = self.footers.iter().any(|text| !text.is_empty());
+        let inset = if has_footer {
+            self.footer_height * 1.5
+        } else if has_header {
+            self.header_height * 1.5
+        } else {
+            self.line_height
+        };
+        let top = inset + if has_header { self.header_height * 1.5 } else { 0. };
+        let bottom = height - inset - if has_footer { self.footer_height * 1.5 } else { 0. };
         PrintGeometry { width, height, inset, body_top: top, body_bottom: bottom,
             number_width: self.number_width, line_height: self.line_height, space_width: self.space_width,
             tab_size: self.tab_size, form_feed_page_break: self.settings["formFeedPageBreak"].as_bool().unwrap_or(false) }.validate()
@@ -204,6 +224,7 @@ impl PrintState {
                 self.pending.borrow_mut().take();
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "native print operation stopped"));
             }
+            let (range, first_line) = self.active_range(info);
             let geometry = match self.geometry(info) {
                 Ok(geometry) => geometry,
                 Err(error) => {
@@ -211,17 +232,17 @@ impl PrintState {
                     return Err(error);
                 }
             };
-            if self.pending.borrow().as_ref().is_some_and(|pending| pending.geometry != geometry) {
+            if self.pending.borrow().as_ref().is_some_and(|pending| pending.geometry != geometry || pending.range != range || pending.first_line != first_line) {
                 self.pending.borrow_mut().take();
             }
             if let Some(layout) = self.layout.borrow().as_ref()
-                && layout.matches(&self.document.range, self.document.first_line, geometry) {
+                && layout.matches(&range, first_line, geometry) {
                 self.layout_error.borrow_mut().take();
                 return Ok(layout.clone());
             }
             let ready = {
                 let pending = self.pending.borrow();
-                if let Some(pending) = pending.as_ref().filter(|pending| pending.geometry == geometry) {
+                if let Some(pending) = pending.as_ref().filter(|pending| pending.geometry == geometry && pending.range == range && pending.first_line == first_line) {
                     match pending.result.try_recv() {
                         Ok(result) => Some(result),
                         Err(mpsc::TryRecvError::Empty) => None,
@@ -236,18 +257,19 @@ impl PrintState {
                 self.layout_error.borrow_mut().take();
                 return Ok(layout);
             }
-            let needs_worker = self.pending.borrow().as_ref().is_none_or(|pending| pending.geometry != geometry);
+            let needs_worker = self.pending.borrow().as_ref().is_none_or(|pending| pending.geometry != geometry || pending.range != range || pending.first_line != first_line);
             if needs_worker {
                 self.pending.borrow_mut().take();
                 let document = self.document.clone();
+                let worker_range = range.clone();
                 let cancelled = Arc::new(AtomicBool::new(false));
                 let worker_cancelled = cancelled.clone();
                 let (sender, result) = mpsc::channel();
                 std::thread::Builder::new().name("matrix-print-pagination".into()).spawn(move || {
-                    let result = objc2::rc::autoreleasepool(|_| document.paginate(geometry, &worker_cancelled));
+                    let result = objc2::rc::autoreleasepool(|_| document.paginate(worker_range, first_line, geometry, &worker_cancelled));
                     if sender.send(result).is_err() { worker_cancelled.store(true, Ordering::Relaxed); }
                 }).map_err(io::Error::other)?;
-                *self.pending.borrow_mut() = Some(PrintPending { geometry, result, cancelled });
+                *self.pending.borrow_mut() = Some(PrintPending { range: range.clone(), first_line, geometry, result, cancelled });
             }
             let limit = NSDate::dateWithTimeIntervalSinceNow(0.01);
             if !run_loop.runMode_beforeDate(&mode, &limit) {
@@ -255,7 +277,7 @@ impl PrintState {
                     let pending = self.pending.borrow();
                     pending
                         .as_ref()
-                        .filter(|pending| pending.geometry == geometry)
+                        .filter(|pending| pending.geometry == geometry && pending.range == range && pending.first_line == first_line)
                         .map(|pending| {
                             pending
                                 .result
@@ -276,12 +298,71 @@ impl PrintState {
         }
     }
 
+    fn expand_template(&self, template: &str, page: usize) -> String {
+        let file = Path::new(&self.title);
+        let file_name = file.file_name().map_or_else(|| self.title.clone(), |name| name.to_string_lossy().into_owned());
+        let current_dir = file.parent().map_or_else(String::new, |path| path.to_string_lossy().into_owned());
+        let page_str = page.to_string();
+        let mut short_used = false;
+        let mut long_used = false;
+        let mut time_used = false;
+        let mut page_used = false;
+        let mut output = String::with_capacity(template.len());
+        let mut rest = template;
+        while let Some(pos) = rest.find("$(") {
+            output.push_str(&rest[..pos]);
+            let after = &rest[pos..];
+            if let Some(tail) = after.strip_prefix("$(FULL_CURRENT_PATH)") {
+                output.push_str(&self.title);
+                rest = tail;
+            } else if let Some(tail) = after.strip_prefix("$(FILE_NAME)") {
+                output.push_str(&file_name);
+                rest = tail;
+            } else if let Some(tail) = after.strip_prefix("$(CURRENT_DIRECTORY)") {
+                output.push_str(&current_dir);
+                rest = tail;
+            } else if !short_used && let Some(tail) = after.strip_prefix("$(SHORT_DATE)") {
+                short_used = true;
+                output.push_str(&self.dates[0]);
+                rest = tail;
+            } else if !long_used && let Some(tail) = after.strip_prefix("$(LONG_DATE)") {
+                long_used = true;
+                output.push_str(&self.dates[1]);
+                rest = tail;
+            } else if !time_used && let Some(tail) = after.strip_prefix("$(TIME)") {
+                time_used = true;
+                output.push_str(&self.dates[2]);
+                rest = tail;
+            } else if !page_used && let Some(tail) = after.strip_prefix("$(CURRENT_PRINTING_PAGE)") {
+                page_used = true;
+                output.push_str(&page_str);
+                rest = tail;
+            } else {
+                output.push_str("$(");
+                rest = &after[2..];
+            }
+        }
+        output.push_str(rest);
+        output
+    }
+
     fn draw_parts(&self, parts: &[String; 3], attributes: &AnyObject, page: usize, y: f64, layout: PrintGeometry) {
+        let clip = NSRect::new(
+            NSPoint::new(layout.inset, y),
+            NSSize::new((layout.width - layout.inset * 2.).max(0.), self.header_height.max(self.footer_height)),
+        );
+        unsafe {
+            let _: () = msg_send![class!(NSGraphicsContext), saveGraphicsState];
+            let _: () = msg_send![class!(NSBezierPath), clipRect: clip];
+        }
         for (index, template) in parts.iter().enumerate() {
-            let text = NSString::from_str(&template.replacen("$(CURRENT_PRINTING_PAGE)", &page.to_string(), 1));
+            let text = NSString::from_str(&self.expand_template(template, page));
             let size = print_size(&text, attributes);
             let x = match index { 0 => layout.inset + 5., 1 => (layout.width - size.width) / 2., _ => layout.width - layout.inset - size.width };
             print_draw(&text, attributes, x, y);
+        }
+        unsafe {
+            let _: () = msg_send![class!(NSGraphicsContext), restoreGraphicsState];
         }
     }
 
@@ -293,13 +374,27 @@ impl PrintState {
                 let width = print_size(&text, &self.number_attributes).width;
                 print_draw(&text, &self.number_attributes, layout.inset + self.number_width - width, offset + y + self.ascent - self.number_ascent);
             }
+            PrintRun::Tab { style, x, y, width } => {
+                let style = &self.styles[style];
+                if style.background != self.background {
+                    print_fill(style.background, NSRect::new(NSPoint::new(x, offset + y), NSSize::new(width, self.line_height)));
+                }
+            }
             PrintRun::Representation { value, style, x, y, width } => {
                 let style = &self.styles[style];
                 let box_y = offset + y + self.ascent - self.control_height;
-                print_fill(style.background, NSRect::new(NSPoint::new(x, offset + y), NSSize::new(width, self.line_height)));
+                let clip = NSRect::new(NSPoint::new(x, offset + y), NSSize::new(width.max(0.), self.line_height));
+                unsafe {
+                    let _: () = msg_send![class!(NSGraphicsContext), saveGraphicsState];
+                    let _: () = msg_send![class!(NSBezierPath), clipRect: clip];
+                }
+                print_fill(style.background, clip);
                 print_fill(style.foreground, NSRect::new(NSPoint::new(x + 1., box_y + 1.), NSSize::new((width - 1.).max(0.), (self.control_height - 1.).max(0.))));
                 print_fill(style.foreground, NSRect::new(NSPoint::new(x + 2., box_y), NSSize::new((width - 3.).max(0.), self.control_height + 1.)));
                 print_draw(&NSString::from_str(&print_unit_text(value)), &style.control_attributes, x + 2., offset + y + self.ascent - self.control_ascent);
+                unsafe {
+                    let _: () = msg_send![class!(NSGraphicsContext), restoreGraphicsState];
+                }
             }
             PrintRun::Text { source, style, x, y, width } => {
                 let style = &self.styles[style];
@@ -411,6 +506,7 @@ fn print_dates() -> [String; 3] {
 
 fn prepare_print_styles(mut snapshot: PrintSnapshot) -> io::Result<PrintSnapshot> {
     if matches!(snapshot.syntax, PrintSyntax::None) { return Ok(snapshot); }
+    let full_range = 0..snapshot.bytes.len();
     let projection = crate::byte_projection::ByteProjection::from_bytes(&snapshot.bytes);
     let text = projection.text().to_string();
     let mut spans = Vec::new();
@@ -421,7 +517,7 @@ fn prepare_print_styles(mut snapshot: PrintSnapshot) -> io::Result<PrintSnapshot
             for span in crate::udl::lex(&text, definition).spans {
                 let selected = projection.source_selection(Selection { anchor: ByteOffset(span.range.start), head: ByteOffset(span.range.end) })
                     .map_err(io::Error::other)?.range();
-                let range = selected.start.0.max(snapshot.range.start)..selected.end.0.min(snapshot.range.end);
+                let range = selected.start.0.max(full_range.start)..selected.end.0.min(full_range.end);
                 if range.start >= range.end { continue; }
                 let style = *styles.entry(span.style).or_insert_with(|| {
                     let appearance = crate::syntax::udl_appearance_with_profile(definition, span.style, &snapshot.profile, 0);
@@ -437,7 +533,7 @@ fn prepare_print_styles(mut snapshot: PrintSnapshot) -> io::Result<PrintSnapshot
             for span in crate::lexers::lex(&text, definition).map_err(io::Error::other)?.spans {
                 let selected = projection.source_selection(Selection { anchor: ByteOffset(span.range.start), head: ByteOffset(span.range.end) })
                     .map_err(io::Error::other)?.range();
-                let range = selected.start.0.max(snapshot.range.start)..selected.end.0.min(snapshot.range.end);
+                let range = selected.start.0.max(full_range.start)..selected.end.0.min(full_range.end);
                 if range.start >= range.end { continue; }
                 let style = *styles.entry(span.style).or_insert_with(|| {
                     let appearance = crate::builtin_language::style_appearance(definition, span.style, *dark, &snapshot.profile, 0);
@@ -452,11 +548,11 @@ fn prepare_print_styles(mut snapshot: PrintSnapshot) -> io::Result<PrintSnapshot
     snapshot.syntax = PrintSyntax::None;
     snapshot.active_fonts = vec![false; snapshot.styles.len()];
     snapshot.active_fonts[0] = true;
-    let selected = snapshot.bytes.slice(snapshot.range.clone()).map_err(io::Error::other)?;
+    let selected = snapshot.bytes.slice(full_range.clone()).map_err(io::Error::other)?;
     let mut span_index = 0;
     for unit in selected.units() {
         if print_unit_is_representation(unit.value) { continue; }
-        let offset = snapshot.range.start + unit.range.start;
+        let offset = full_range.start + unit.range.start;
         while spans.get(span_index).is_some_and(|span| span.range.end <= offset) { span_index += 1; }
         let style = spans.get(span_index).filter(|span| span.range.contains(&offset)).map_or(0, |span| span.style);
         snapshot.active_fonts[style] = true;
@@ -480,7 +576,7 @@ fn font_index(
 }
 
 fn prepare_print(snapshot: PrintSnapshot) -> io::Result<PrintState> {
-    let PrintSnapshot { bytes, range, first_line, title, profile, controls, number, syntax: _, styles: appearances,
+    let PrintSnapshot { bytes, selection, max_line, title, profile, controls, number, syntax: _, styles: appearances,
         active_fonts, spans, tabs, settings } = snapshot;
     MainThreadMarker::new().ok_or_else(|| io::Error::other("printing requires the main thread"))?;
     let info = NSPrintInfo::sharedPrintInfo().copy();
@@ -488,6 +584,7 @@ fn prepare_print(snapshot: PrintSnapshot) -> io::Result<PrintState> {
     info.setVerticalPagination(NSPrintingPaginationMode::Automatic);
     info.setHorizontallyCentered(false);
     info.setVerticallyCentered(false);
+    unsafe { let _: () = msg_send![&*info, setSelectionOnly: Bool::new(selection.is_some())]; }
     print_margins(&info, &settings);
     let option = settings["printOption"].as_i64().unwrap_or(3);
     let mut native_fonts = Vec::new();
@@ -506,8 +603,9 @@ fn prepare_print(snapshot: PrintSnapshot) -> io::Result<PrintState> {
         ascent = ascent.max(font.ascender());
         line_height = line_height.max(height(&font));
         let attributes = print_attributes(&font, print_color(number.foreground, option, false), number.underline);
-        let width = print_size(&NSString::from_str("99999   "), &attributes).width;
-        (attributes, width, if option == 0 { number.background } else { 0xffffff }, font.ascender())
+        let sample = line_number_sample(max_line);
+        let width = print_size(&NSString::from_str(&sample), &attributes).width;
+        (attributes, width, print_color(number.background, option, true), font.ascender())
     } else { (attributes.clone(), 0., 0xffffff, 0.) };
     let mut styles = Vec::new();
     let mut style_fonts = Vec::new();
@@ -555,24 +653,17 @@ fn prepare_print(snapshot: PrintSnapshot) -> io::Result<PrintState> {
         fonts.push(PrintFontSpec::from_font(font, ascii_widths, other_widths)?);
     }
     let dates = print_dates();
-    let file = Path::new(&title);
-    let expand = |template: &str| {
-        template.replace("$(FULL_CURRENT_PATH)", &title)
-            .replace("$(FILE_NAME)", &file.file_name().map_or_else(|| title.clone(), |name| name.to_string_lossy().into_owned()))
-            .replace("$(CURRENT_DIRECTORY)", &file.parent().map_or_else(String::new, |path| path.to_string_lossy().into_owned()))
-            .replacen("$(SHORT_DATE)", &dates[0], 1).replacen("$(LONG_DATE)", &dates[1], 1).replacen("$(TIME)", &dates[2], 1)
-    };
-    let headers = ["headerLeft", "headerMiddle", "headerRight"].map(|key| expand(settings[key].as_str().unwrap_or("")));
-    let footers = ["footerLeft", "footerMiddle", "footerRight"].map(|key| expand(settings[key].as_str().unwrap_or("")));
+    let headers = ["headerLeft", "headerMiddle", "headerRight"].map(|key| settings[key].as_str().unwrap_or("").to_owned());
+    let footers = ["footerLeft", "footerMiddle", "footerRight"].map(|key| settings[key].as_str().unwrap_or("").to_owned());
     let header_font = print_font(settings["headerFontName"].as_str().filter(|name| !name.is_empty()).unwrap_or("Arial"), settings["headerFontSize"].as_f64().filter(|size| *size > 0.).unwrap_or(9.), settings["headerFontStyle"].as_i64().unwrap_or(0) & 1 != 0, settings["headerFontStyle"].as_i64().unwrap_or(0) & 2 != 0)?;
     let footer_font = print_font(settings["footerFontName"].as_str().filter(|name| !name.is_empty()).unwrap_or("Arial"), settings["footerFontSize"].as_f64().filter(|size| *size > 0.).unwrap_or(9.), settings["footerFontStyle"].as_i64().unwrap_or(0) & 1 != 0, settings["footerFontStyle"].as_i64().unwrap_or(0) & 2 != 0)?;
     let header_height = height(&header_font);
     let footer_height = height(&footer_font);
-    let document = Arc::new(PrintDocument { bytes, range, first_line, fonts, style_fonts,
+    let document = Arc::new(PrintDocument { bytes, selection, fonts, style_fonts,
         style_remap: remap, spans: Arc::new(spans), control_font });
     Ok(PrintState {
         document, styles, info, title, line_height, space_width, tab_size: tabs.size.max(1),
-        headers, footers, header_attributes: print_attributes(&header_font, 0, false),
+        dates, headers, footers, header_attributes: print_attributes(&header_font, 0, false),
         footer_attributes: print_attributes(&footer_font, 0, false), number_attributes,
         header_height, footer_height, number_width, number_background, number_ascent,
         ascent, control_height, control_ascent, background: print_color(profile.background, option, true), settings,
@@ -583,21 +674,34 @@ fn prepare_print(snapshot: PrintSnapshot) -> io::Result<PrintState> {
 
 fn run_print(state: PrintState, show_panel: bool) -> io::Result<bool> {
     let mtm = MainThreadMarker::new().ok_or_else(|| io::Error::other("printing requires the main thread"))?;
-    let layout = state.layout.borrow().clone().ok_or_else(|| io::Error::other("print pagination is unavailable"))?;
-    let geometry = layout.geometry();
+    let frame_size = if let Some(layout) = state.layout.borrow().as_ref() {
+        let geometry = layout.geometry();
+        NSSize::new(geometry.width, geometry.height * layout.page_count() as f64)
+    } else {
+        let paper = state.info.paperSize();
+        NSSize::new(paper.width.max(1.), paper.height.max(1.))
+    };
     let info = state.info.clone();
+    let has_selection = state.document.selection.is_some();
     let title = Path::new(&state.title).file_stem().and_then(|name| name.to_str()).unwrap_or(&state.title).to_owned();
     let allocated = MatrixPrintView::alloc(mtm).set_ivars(state);
-    let view: Retained<MatrixPrintView> = unsafe { msg_send![super(allocated), initWithFrame: NSRect::new(NSPoint::new(0., 0.), NSSize::new(geometry.width, geometry.height * layout.page_count() as f64))] };
+    let view: Retained<MatrixPrintView> = unsafe { msg_send![super(allocated), initWithFrame: NSRect::new(NSPoint::new(0., 0.), frame_size)] };
     let operation = NSPrintOperation::printOperationWithView_printInfo(&view, &info);
     operation.setJobTitle(Some(&NSString::from_str(&title)));
     operation.setShowsPrintPanel(show_panel);
+    if show_panel && has_selection {
+        unsafe {
+            let panel: Retained<AnyObject> = msg_send![&*operation, printPanel];
+            let options: usize = msg_send![&*panel, options];
+            let _: () = msg_send![&*panel, setOptions: options | (1usize << 5)];
+        }
+    }
     operation.setShowsProgressPanel(true);
     let result = operation.runOperation();
     view.ivars().pending.borrow_mut().take();
     if let Some(error) = view.ivars().error.borrow_mut().take() { return Err(error); }
     if let Some(error) = view.ivars().layout_error.borrow_mut().take() {
-        if error.kind() == io::ErrorKind::Interrupted { return Ok(false); }
+        if !result || error.kind() == io::ErrorKind::Interrupted { return Ok(false); }
         return Err(error);
     }
     Ok(result)
@@ -617,8 +721,16 @@ impl MatrixWindow {
             Ok(selection) => selection.range(),
             Err(error) => { self.notify_editor_error(error.to_string(), cx); return; }
         };
-        let range = if show_panel && !selection.is_empty() { selection.start.0..selection.end.0 } else { 0..bytes.len() };
-        let first_line = match bytes.line_index(range.start) {
+        let selection = if show_panel && !selection.is_empty() {
+            let first_line = match bytes.line_index(selection.start.0) {
+                Ok(line) => line + 1,
+                Err(error) => { self.notify_editor_error(error.to_string(), cx); return; }
+            };
+            Some((selection.start.0..selection.end.0, first_line))
+        } else {
+            None
+        };
+        let max_line = match bytes.line_index(bytes.len()) {
             Ok(line) => line + 1,
             Err(error) => { self.notify_editor_error(error.to_string(), cx); return; }
         };
@@ -637,7 +749,7 @@ impl MatrixWindow {
             Err(error) => { self.notify_editor_error(error.to_string(), cx); return; }
         };
         let styles = vec![profile.clone()];
-        let snapshot = PrintSnapshot { bytes, range, first_line, title, profile, controls, number, syntax,
+        let snapshot = PrintSnapshot { bytes, selection, max_line, title, profile, controls, number, syntax,
             styles, active_fonts: vec![true], spans: Vec::new(), tabs, settings };
         self.printing = true;
         cx.notify();
@@ -647,12 +759,20 @@ impl MatrixWindow {
             let result = async {
                 let snapshot = preparing.await?;
                 let state = prepare_print(snapshot)?;
-                let geometry = state.geometry(&state.info)?;
-                let document = state.document.clone();
-                let layout = executor.spawn(async move {
-                    objc2::rc::autoreleasepool(|_| document.paginate(geometry, &AtomicBool::new(false)))
-                }).await?;
-                *state.layout.borrow_mut() = Some(layout);
+                let (range, first_line) = state.active_range(&state.info);
+                match state.geometry(&state.info) {
+                    Ok(geometry) => {
+                        let document = state.document.clone();
+                        let layout = executor.spawn(async move {
+                            objc2::rc::autoreleasepool(|_| document.paginate(range, first_line, geometry, &AtomicBool::new(false)))
+                        }).await?;
+                        *state.layout.borrow_mut() = Some(layout);
+                    }
+                    Err(error) if !show_panel => return Err(error),
+                    Err(error) => {
+                        *state.layout_error.borrow_mut() = Some(error);
+                    }
+                }
                 run_print(state, show_panel)
             }.await;
             if let Err(error) = view.update(cx, |view, cx| {
@@ -666,8 +786,7 @@ impl MatrixWindow {
     fn print_syntax(&self, language: crate::syntax::Language) -> io::Result<PrintSyntax> {
         if !print_language_has_styles(language) { return Ok(PrintSyntax::None); }
         if let crate::syntax::Language::UserDefined(id) = language {
-            return self.udl.registry.definition(id).cloned().map(PrintSyntax::UserDefined)
-                .ok_or_else(|| io::Error::other("print user language is unavailable"));
+            return Ok(self.udl.registry.definition(id).cloned().map_or(PrintSyntax::None, PrintSyntax::UserDefined));
         }
         let id = match language { crate::syntax::Language::Builtin(id) => id, crate::syntax::Language::Json => 57, _ => return Ok(PrintSyntax::None) };
         let catalog = crate::languages::catalog().map_err(io::Error::other)?;

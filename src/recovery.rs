@@ -35,7 +35,8 @@ enum RecoveryBoundary<'a> {
 impl RecoveryBoundary<'_> {
     fn position(&self, mut offset: usize) -> ByteOffset {
         match self {
-            Self::Unchecked | Self::Source(_) => {}
+            Self::Unchecked => {}
+            Self::Source(bytes) => offset = offset.min(bytes.len()),
             Self::Text(text) => {
                 offset = offset.min(text.len());
                 while !text.is_char_boundary(offset) { offset -= 1; }
@@ -509,9 +510,24 @@ impl RecoveryManager {
         self.snapshot_mode
     }
 
-    pub fn has_buffer_backup(&self, id: BufferId) -> io::Result<bool> {
+    pub fn has_buffer_backup(&self, workspace: &Workspace, id: BufferId) -> io::Result<bool> {
+        let Some(buffer) = workspace.buffers().iter().find(|buffer| buffer.id() == id) else {
+            return Ok(false);
+        };
+        if buffer.is_large_file() {
+            return Ok(false);
+        }
+        let revision = buffer.editor.document().text_revision();
         for session in &self.sessions {
             let Some(key) = session.buffers.get(&id) else { continue; };
+            let up_to_date = session.backup_revisions.get(&id).is_some_and(|(saved, format, codepage)| {
+                std::sync::Arc::ptr_eq(saved, &revision)
+                    && *format == buffer.format()
+                    && *codepage == buffer.byte_code_page()
+            }) || !buffer.editor.document().has_text_edits();
+            if !up_to_date {
+                return Ok(false);
+            }
             let document = match session.store.load_json(&snapshot_metadata_path(key)?) {
                 Ok(document) => document,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -911,13 +927,58 @@ impl RecoverySession {
         Ok(active)
     }
 
+    pub(crate) fn preload_session_files(
+        manifest: &Value,
+        already_open: &BTreeSet<PathBuf>,
+    ) -> io::Result<BTreeMap<String, io::Result<(DiskFile, crate::byte_buffer::ByteBuffer)>>> {
+        let mut loaded = BTreeMap::new();
+        let Some(entries) = manifest.get("documents").and_then(Value::as_array) else {
+            return Ok(loaded);
+        };
+        for entry in entries {
+            let document = SessionDocument::parse(entry)?;
+            let Some(path) = &document.path else { continue; };
+            let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+            if already_open.contains(&canonical) || already_open.contains(path) {
+                continue;
+            }
+            let codepage = crate::files::ByteFormatCodePage::from_value(&entry["codepage"])?;
+            let unicode_format = crate::files::UnicodeFormat::from_value(&entry["unicode_format"])?;
+            loaded.insert(document.key, DiskFile::load_selected_encoding_with_format(path, unicode_format, codepage));
+        }
+        Ok(loaded)
+    }
+
     fn restore_document_data(
         workspace: &mut Workspace,
         manifest: &Value,
         keys: &[String],
         snapshot_mode: bool,
         deduplicate: bool,
+        load_snapshot: impl FnMut(&str) -> io::Result<RecoverySnapshot>,
+        warnings: &mut Vec<String>,
+    ) -> io::Result<(BTreeMap<BufferId, String>, Option<BufferId>)> {
+        Self::restore_document_data_with_preloaded(
+            workspace,
+            manifest,
+            keys,
+            snapshot_mode,
+            deduplicate,
+            load_snapshot,
+            None,
+            warnings,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn restore_document_data_with_preloaded(
+        workspace: &mut Workspace,
+        manifest: &Value,
+        keys: &[String],
+        snapshot_mode: bool,
+        deduplicate: bool,
         mut load_snapshot: impl FnMut(&str) -> io::Result<RecoverySnapshot>,
+        mut preloaded: Option<BTreeMap<String, io::Result<(DiskFile, crate::byte_buffer::ByteBuffer)>>>,
         warnings: &mut Vec<String>,
     ) -> io::Result<(BTreeMap<BufferId, String>, Option<BufferId>)> {
         warnings.clear();
@@ -943,6 +1004,7 @@ impl RecoverySession {
         let mut codepages = BTreeMap::new();
         let mut source_offsets = BTreeSet::new();
         let mut udl_names = BTreeMap::new();
+        let mut reused_open: BTreeMap<String, BufferId> = BTreeMap::new();
         for document in documents {
             if let Some(name) = &document.udl { udl_names.insert(document.key.clone(),name.clone()); }
             if snapshot_mode && keys.contains(&document.key) {
@@ -964,11 +1026,37 @@ impl RecoverySession {
                 }
             }
             if let Some(path) = &document.path {
-                let codepage = manifest["documents"].as_array().and_then(|entries| entries.iter().find(|entry| entry["key"].as_str() == Some(document.key.as_str()))).map(|entry| crate::files::ByteFormatCodePage::from_value(&entry["codepage"])).transpose()?.flatten();
-                match DiskFile::load_with_code_page(path,codepage) {
-                    Ok((file, text)) => {
-                        let boundary = RecoveryBoundary::Text(text.as_str().into());
-                        let mut editor = EditorSession::from_file_text(&text);
+                if deduplicate {
+                    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+                    if let Some(existing_id) = workspace.buffers().iter().find(|buffer| {
+                        buffer
+                            .disk_file
+                            .as_ref()
+                            .is_some_and(|existing| !existing.is_placeholder() && (existing.path() == canonical || existing.path() == path.as_path()))
+                    }).map(|buffer| buffer.id()) {
+                        reused_open.insert(document.key.clone(), existing_id);
+                        continue;
+                    }
+                }
+                let entry = manifest["documents"]
+                    .as_array()
+                    .and_then(|entries| entries.iter().find(|entry| entry["key"].as_str() == Some(document.key.as_str())));
+                let codepage = entry
+                    .map(|entry| crate::files::ByteFormatCodePage::from_value(&entry["codepage"]))
+                    .transpose()?
+                    .flatten();
+                let unicode_format = entry
+                    .map(|entry| crate::files::UnicodeFormat::from_value(&entry["unicode_format"]))
+                    .transpose()?
+                    .flatten();
+                let loaded = preloaded
+                    .as_mut()
+                    .and_then(|map| map.remove(&document.key))
+                    .unwrap_or_else(|| DiskFile::load_selected_encoding_with_format(path, unicode_format, codepage));
+                match loaded {
+                    Ok((file, bytes)) => {
+                        let boundary = RecoveryBoundary::Source(bytes.clone());
+                        let mut editor = EditorSession::from_file_bytes(bytes);
                         editor
                             .select(Selection {
                                 anchor: boundary.position(document.selection.anchor.0),
@@ -978,6 +1066,9 @@ impl RecoverySession {
                         editor.set_read_only(file.is_read_only());
                         let format = file.format();
                         let loaded_bytes = file.loaded_len() as u64;
+                        if file.byte_code_page().is_none() && matches!(format, UnicodeFormat::Utf8(_)) {
+                            source_offsets.insert(document.key.clone());
+                        }
                         parts.push((
                             document.key,
                             (editor, Some(file), String::new(), format),
@@ -1000,7 +1091,15 @@ impl RecoverySession {
             }
         }
         let mut buffers = BTreeMap::new();
+        let mut reused = BTreeSet::new();
         let mut active = None;
+        for (key, id) in reused_open {
+            if manifest.get("active").and_then(Value::as_str) == Some(key.as_str()) {
+                active = Some(id);
+            }
+            reused.insert(id);
+            buffers.insert(id, key);
+        }
         workspace
             .check_recovery_capacity(parts.len())
             .map_err(|error| io::Error::other(error.to_string()))?;
@@ -1023,27 +1122,57 @@ impl RecoverySession {
             } else {
                 None
             };
-            let id = match existing {
-                Some(id) => {
+            let placeholder_target = if deduplicate {
+                disk.as_ref().filter(|file| !file.is_placeholder()).and_then(|file| {
+                    workspace
+                        .buffers()
+                        .iter()
+                        .find(|buffer| {
+                            buffer
+                                .disk_file
+                                .as_ref()
+                                .is_some_and(|existing| existing.is_placeholder() && existing.path() == file.path())
+                        })
+                        .map(|buffer| buffer.id())
+                })
+            } else {
+                None
+            };
+            let id = match (existing, placeholder_target) {
+                (Some(id), _) => {
+                    reused.insert(id);
                     workspace
                         .activate(id)
                         .map_err(|error| invalid(&error.to_string()))?;
                     id
                 }
-                None => workspace
+                (None, Some(id)) => {
+                    if let Some(buffer) = workspace.buffers_mut().find(|buffer| buffer.id() == id) {
+                        buffer.editor = editor;
+                        buffer.other_editor = None;
+                        buffer.disk_file = disk;
+                    }
+                    workspace
+                        .activate(id)
+                        .map_err(|error| invalid(&error.to_string()))?;
+                    id
+                }
+                (None, None) => workspace
                     .append_recovered_buffer_with_size(editor, disk, name, format, loaded_bytes)
                     .map_err(|error| io::Error::other(error.to_string()))?,
             };
-            if let Some(language) = language {
-                let language = if matches!(language,crate::syntax::Language::UserDefined(_)) {
-                    match udl_names.get(&key) {
-                        Some(name) => workspace.udl_language_named(name),
-                        None => workspace.udl_language_name(language).map(|_| language),
-                    }.unwrap_or_else(|| { warnings.push(format!("{key}: user language is no longer available; restored as normal text")); crate::syntax::Language::NormalText })
-                } else { language };
-                workspace.active_mut().set_language(language);
+            if !reused.contains(&id) {
+                if let Some(language) = language {
+                    let language = if matches!(language,crate::syntax::Language::UserDefined(_)) {
+                        match udl_names.get(&key) {
+                            Some(name) => workspace.udl_language_named(name),
+                            None => workspace.udl_language_name(language).map(|_| language),
+                        }.unwrap_or_else(|| { warnings.push(format!("{key}: user language is no longer available; restored as normal text")); crate::syntax::Language::NormalText })
+                    } else { language };
+                    workspace.active_mut().set_language(language);
+                }
+                if let Some(codepage) = codepages.get(&key) { workspace.active_mut().restore_byte_code_page(*codepage); }
             }
-            if let Some(codepage) = codepages.get(&key) { workspace.active_mut().restore_byte_code_page(*codepage); }
             if manifest.get("active").and_then(Value::as_str) == Some(key.as_str()) {
                 active = Some(id);
             }
@@ -1055,13 +1184,13 @@ impl RecoverySession {
                     .view_buffer_ids(ViewId::Primary)
                     .iter()
                     .copied()
-                    .filter(|id| !buffers.contains_key(id))
+                    .filter(|id| !buffers.contains_key(id) || reused.contains(id))
                     .collect(),
                 workspace
                     .view_buffer_ids(ViewId::Secondary)
                     .iter()
                     .copied()
-                    .filter(|id| !buffers.contains_key(id))
+                    .filter(|id| !buffers.contains_key(id) || reused.contains(id))
                     .collect(),
             ];
             let mut actives = [None, None];
@@ -1072,9 +1201,13 @@ impl RecoverySession {
                         if let Some((id, _)) = buffers.iter().find(|(_, key)| {
                             entry.get("key").and_then(Value::as_str) == Some(key.as_str())
                         }) {
-                            memberships[index].push(*id);
-                            restored_active = Some(*id);
-                            if entry.get("key") == view.get("active") {
+                            if !reused.contains(id) {
+                                memberships[index].push(*id);
+                                restored_active = Some(*id);
+                                if entry.get("key") == view.get("active") {
+                                    actives[index] = Some(*id);
+                                }
+                            } else if memberships[index].contains(id) && entry.get("key") == view.get("active") {
                                 actives[index] = Some(*id);
                             }
                         }
@@ -1114,6 +1247,9 @@ impl RecoverySession {
                             }) else {
                                 continue;
                             };
+                            if reused.contains(id) {
+                                continue;
+                            }
                             let state = parse_view_state(&entry["state"])?;
                             workspace
                                 .set_view_state(target, *id, state)
@@ -1162,6 +1298,9 @@ impl RecoverySession {
                 }) else {
                     continue;
                 };
+                if reused.contains(id) {
+                    continue;
+                }
                 workspace
                     .set_pinned(
                         *id,
@@ -1402,7 +1541,13 @@ impl RecoverySession {
                 .as_ref()
                 .map(|file| serde_json::to_value(file.path()))
                 .transpose()?;
-            let fields = serde_json::json!({"key": key, "path": path, "anchor": selection.anchor.0, "head": selection.head.0, "language": buffer.language().key(), "udl":buffer.udl_name(),"codepage":buffer.byte_code_page().map(crate::files::ByteFormatCodePage::value),"pinned":buffer.is_pinned(),"monitoring":buffer.is_monitoring(),"user_read_only":buffer.is_user_read_only(),"marks":buffer.editor.document().bookmarked_lines().collect::<Vec<_>>()});
+            let unicode_format = buffer
+                .byte_code_page()
+                .is_none()
+                .then(|| buffer.disk_file.as_ref().and_then(DiskFile::explicit_unicode_format))
+                .flatten()
+                .map(crate::files::UnicodeFormat::key);
+            let fields = serde_json::json!({"key": key, "path": path, "anchor": selection.anchor.0, "head": selection.head.0, "language": buffer.language().key(), "udl":buffer.udl_name(),"codepage":buffer.byte_code_page().map(crate::files::ByteFormatCodePage::value),"unicode_format":unicode_format,"pinned":buffer.is_pinned(),"monitoring":buffer.is_monitoring(),"user_read_only":buffer.is_user_read_only(),"marks":buffer.editor.document().bookmarked_lines().collect::<Vec<_>>()});
             let mut entry = previous_document
                 .as_ref()
                 .and_then(|manifest| manifest.get("documents"))
@@ -1450,6 +1595,22 @@ impl RecoverySession {
             preserve_manifest_extensions(previous, &mut current);
         }
         self.validate_manifest(&current)?;
+        for key in previous.iter().filter(|key| !keys.contains(key)) {
+            let path = snapshot_metadata_path(key)?;
+            match self.store.load_json(&path) {
+                Ok(document) => {
+                    let backup = raw_backup::path(&self.store, &document)?;
+                    match fs::remove_file(backup) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error),
+                    }
+                    fs::remove_file(self.store.root().join(path))?;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
         if !previous_document
             .as_ref()
             .is_some_and(|previous| contains_fields(previous, &current))
@@ -1468,22 +1629,6 @@ impl RecoverySession {
                     manifest["recent_files_limit"] = current["recent_files_limit"].clone();
                     Ok(())
                 })?;
-        }
-        for key in previous.iter().filter(|key| !keys.contains(key)) {
-            let path = snapshot_metadata_path(key)?;
-            match self.store.load_json(&path) {
-                Ok(document) => {
-                    let backup = raw_backup::path(&self.store, &document)?;
-                    match fs::remove_file(backup) {
-                        Ok(()) => {}
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                        Err(error) => return Err(error),
-                    }
-                    fs::remove_file(self.store.root().join(path))?;
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
         }
         self.buffers
             .retain(|id, _| workspace.buffers().iter().any(|buffer| buffer.id() == *id));
@@ -1596,7 +1741,7 @@ fn snapshot_metadata_path(key: &str) -> io::Result<PathBuf> {
 impl RecoverySnapshot {
     fn uses_source_offsets(&self) -> io::Result<bool> {
         Ok(self.raw.is_some()
-            && parse_format(&self.document)? == UnicodeFormat::Utf8(Utf8Format::Plain)
+            && matches!(parse_format(&self.document)?, UnicodeFormat::Utf8(_))
             && crate::files::ByteFormatCodePage::from_value(&self.document["codepage"])?.is_none())
     }
 
@@ -1616,7 +1761,7 @@ impl RecoverySnapshot {
             .map(DiskFile::recovery_state)
             .transpose()?;
         let raw_utf8 = buffer.byte_code_page().is_none()
-            && buffer.format() == UnicodeFormat::Utf8(Utf8Format::Plain);
+            && matches!(buffer.format(), UnicodeFormat::Utf8(_));
         let raw = if raw_utf8 || buffer.byte_code_page() == Some(crate::files::ByteFormatCodePage::Unspecified) {
             Some(buffer.editor.document().byte_snapshot().to_vec())
         } else { None };
@@ -1666,9 +1811,6 @@ impl RecoverySnapshot {
                 let backup_missing = if document.get("backupFilePath").is_some() {
                     !raw_backup::path(store, &document)?.try_exists()?
                 } else { true };
-                if modified == Some(false) && backup_missing && document.get("backupFilePath").is_some() {
-                    return Ok(());
-                }
                 if modified == Some(true) || backup_missing {
                     (Some(document), true)
                 } else {
@@ -1682,42 +1824,68 @@ impl RecoverySnapshot {
             Err(error) if error.kind() == io::ErrorKind::NotFound => (None, true),
             Err(error) => return Err(error),
         };
-        let backup = match &existing {
+        let mut backup = match &existing {
             Some(document) if document.get("backupFilePath").is_some() => raw_backup::path(store, document)?,
             Some(_) => raw_backup::new_path(store, &self.document)?,
             None => raw_backup::new_path(store, &self.document)?,
         };
+        let previous_lossless_utf8 = existing
+            .as_ref()
+            .and_then(|document| document.get("backupLosslessUtf8"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut lossless_utf8 = previous_lossless_utf8;
+        let mut previous_backup = None;
         if body_changed {
-            if let Some(codepage) = crate::files::ByteFormatCodePage::from_value(&self.document["codepage"])? {
+            let codepage = crate::files::ByteFormatCodePage::from_value(&self.document["codepage"])?;
+            let encoded = codepage.filter(|_| self.raw.is_none()).map(|codepage| codepage.encode(&self.text));
+            lossless_utf8 = encoded.as_ref().is_some_and(Result::is_err);
+            if existing.as_ref().is_some_and(|document| {
+                document.get("backupFilePath").is_some()
+                    && (lossless_utf8 != previous_lossless_utf8
+                        || document["format"] != self.document["format"]
+                        || document["codepage"] != self.document["codepage"])
+            }) {
+                let next = raw_backup::new_path(store, &self.document)?;
+                previous_backup = Some(std::mem::replace(&mut backup, next));
+            }
+            let bytes = self.raw.as_deref()
+                .or_else(|| encoded.as_ref().and_then(|result| result.as_ref().ok()).map(Vec::as_slice))
+                .unwrap_or(self.text.as_bytes());
+            if codepage.is_some() {
                 use std::io::Write;
-                let encoded;
-                let bytes = match &self.raw {
-                    Some(bytes) => bytes.as_slice(),
-                    None => { encoded = codepage.encode(&self.text)?; encoded.as_slice() },
-                };
                 let parent = backup.parent().ok_or_else(|| invalid("backup directory is missing"))?;
                 let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
                 temporary.write_all(bytes)?;
                 temporary.as_file().sync_all()?;
                 temporary.persist(&backup).map_err(|error| error.error)?;
             } else {
-                let bytes = self.raw.as_deref().unwrap_or(self.text.as_bytes());
                 raw_backup::write(&backup,bytes,parse_format(&self.document)?,self.document["disk"].is_null())?;
             }
         }
         let mut current = self.document.clone();
         current["backupFilePath"] = serde_json::to_value(&backup)?;
+        current["backupLosslessUtf8"] = Value::Bool(lossless_utf8);
         if metadata_has_body || !existing
             .as_ref()
             .is_some_and(|document| contains_fields(document, &current))
         {
             let defaults = existing.as_ref().unwrap_or(&current);
-            store.update_json(&metadata_path, defaults, |document| {
+            let result = store.update_json(&metadata_path, defaults, |document| {
                 merge_fields(document, &current);
                 if let Some(fields) = document.as_object_mut() { fields.remove("text"); }
                 if let Some(fields) = document["disk"].as_object_mut() { fields.remove("bytes"); }
                 Ok(())
-            })?;
+            });
+            if let Some(previous_backup) = previous_backup {
+                let obsolete = if result.is_ok() { &previous_backup } else { &backup };
+                if let Err(error) = fs::remove_file(obsolete)
+                    && error.kind() != io::ErrorKind::NotFound
+                {
+                    eprintln!("Could not remove superseded recovery backup {}: {error}", obsolete.display());
+                }
+            }
+            result?;
         }
         Ok(())
     }
@@ -1749,13 +1917,21 @@ impl RecoverySnapshot {
             let path = raw_backup::path(store, &document)?;
             if let Some(codepage) = crate::files::ByteFormatCodePage::from_value(&document["codepage"])? {
                 let bytes = fs::read(&path)?;
-                let text = if codepage == crate::files::ByteFormatCodePage::Unspecified {
+                let text = if document["backupLosslessUtf8"].as_bool() == Some(true) {
+                    String::from_utf8(bytes.clone()).map_err(|error| invalid(&error.to_string()))?
+                } else if codepage == crate::files::ByteFormatCodePage::Unspecified {
                     let text = String::from_utf8_lossy(&bytes).into_owned(); raw = Some(bytes.clone()); text
                 } else { codepage.decode(&bytes)? };
                 (text,bytes.len() as u64)
-            } else if parse_format(&document)? == UnicodeFormat::Utf8(Utf8Format::Plain) {
-                let bytes = raw_backup::read_bytes(&path)?;
+            } else if let UnicodeFormat::Utf8(utf8) = parse_format(&document)? {
+                let mut bytes = raw_backup::read_bytes(&path)?;
                 let length = bytes.len() as u64;
+                if utf8 == Utf8Format::Bom {
+                    if !bytes.starts_with(b"\xef\xbb\xbf") {
+                        return Err(invalid("backup encoding does not match its metadata"));
+                    }
+                    bytes.drain(..3);
+                }
                 raw = Some(bytes);
                 (String::new(), length)
             } else { (raw_backup::read(&path,parse_format(&document)?)?,fs::metadata(path)?.len()) }
@@ -1816,7 +1992,6 @@ impl RecoverySnapshot {
         let disk = match document.get("disk") {
             Some(Value::Null) => None,
             Some(state) => {
-                let mut state = state.clone();
                 let bytes = if state.get("bytes").is_none() {
                     let path: PathBuf = serde_json::from_value(state["path"].clone())?;
                     let _access = match crate::file_access::read(&path) {
@@ -1824,24 +1999,31 @@ impl RecoverySnapshot {
                         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
                         Err(error) => return Err(error),
                     };
-                    match fs::read(&path) {
-                        Ok(bytes) => {
+                    match fs::metadata(&path) {
+                        Ok(metadata) => {
                             #[cfg(unix)]
-                            {
+                            let same_identity = {
                                 use std::os::unix::fs::MetadataExt;
-                                let metadata = fs::metadata(&path)?;
-                                state["device"] = metadata.dev().into();
-                                state["inode"] = metadata.ino().into();
+                                state.get("device").and_then(Value::as_u64) == Some(metadata.dev())
+                                    && state.get("inode").and_then(Value::as_u64) == Some(metadata.ino())
+                            };
+                            #[cfg(not(unix))]
+                            let same_identity = true;
+                            if same_identity {
+                                match fs::read(&path) {
+                                    Ok(bytes) => Some(bytes),
+                                    Err(error) if error.kind() == io::ErrorKind::NotFound => Some(Vec::new()),
+                                    Err(error) => return Err(error),
+                                }
+                            } else {
+                                Some(Vec::new())
                             }
-                            Some(bytes)
                         }
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                            Some(Vec::new())
-                        }
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => Some(Vec::new()),
                         Err(error) => return Err(error),
                     }
                 } else { None };
-                Some(DiskFile::from_recovery_state(&state, raw_utf8, bytes)?)
+                Some(DiskFile::from_recovery_state(state, raw_utf8, bytes)?)
             }
             None => return Err(invalid("recovery disk association is missing")),
         };

@@ -27,7 +27,7 @@ pub(super) struct State {
     mode: RequestMode,
     task: Option<gpui::Task<()>>,
     scroll: gpui::UniformListScrollHandle,
-    auto_insert: [crate::intelligence::auto_insert::Tracker; 2],
+    auto_insert: [(Option<crate::workspace::BufferId>, crate::intelligence::auto_insert::Tracker); 2],
     calltip_cache: [Option<(crate::syntax::Language, SignatureHelp)>; 2],
 }
 
@@ -63,6 +63,10 @@ impl MatrixWindow {
         self.intelligence.settings.maintain_indent
     }
 
+    pub(super) fn clear_auto_insert_tracker(&mut self) {
+        self.intelligence.auto_insert[self.pane as usize] = Default::default();
+    }
+
     pub(super) fn commit_editor_text(
         &mut self,
         text: &str,
@@ -91,7 +95,12 @@ impl MatrixWindow {
         }
         let pane = self.pane as usize;
         let language = self.workspace.active().language();
-        let mut tracker = std::mem::take(&mut self.intelligence.auto_insert[pane]);
+        let buffer_id = self.workspace.active().id();
+        let mut tracker = if self.intelligence.auto_insert[pane].0 == Some(buffer_id) {
+            std::mem::take(&mut self.intelligence.auto_insert[pane].1)
+        } else {
+            crate::intelligence::auto_insert::Tracker::default()
+        };
         let grouped = indentation || text.chars().any(|character| settings.may_edit(character));
         if grouped {
             self.editor_mut().begin_undo_action();
@@ -122,7 +131,7 @@ impl MatrixWindow {
         if grouped {
             self.editor_mut().end_undo_action();
         }
-        self.intelligence.auto_insert[pane] = tracker;
+        self.intelligence.auto_insert[pane] = (Some(buffer_id), tracker);
         result
     }
 

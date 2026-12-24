@@ -178,6 +178,7 @@ struct RegexLastMatch {
     end: usize,
     continuation_end: usize,
     modified: bool,
+    query: Option<(String, bool, bool)>,
 }
 
 impl RegexState {
@@ -189,14 +190,22 @@ impl RegexState {
     fn last_was_empty(&self) -> bool {
         self.last_match.as_ref().is_some_and(|found| found.start == found.end)
     }
-    fn is_continuation(&self, position: i128, backwards: bool) -> bool {
+    fn is_continuation(&self, position: i128, backwards: bool, query: Option<(&str, LiteralOptions)>) -> bool {
         self.last_match.as_ref().is_some_and(|found| !found.modified
-            && position == if backwards { found.start as i128 } else { found.continuation_end as i128 })
+            && position == if backwards { found.start as i128 } else { found.continuation_end as i128 }
+            && match (&found.query, query) {
+                (Some((prev, prev_case, prev_dot)), Some((curr, opts))) => {
+                    let dot = matches!(opts.mode, SearchMode::Regex { dot_matches_newline: true });
+                    prev == curr && *prev_case == opts.match_case && *prev_dot == dot
+                }
+                _ => true,
+            })
     }
 
-    fn found(&mut self, range: &Range<ByteOffset>) {
+    fn found(&mut self, range: &Range<ByteOffset>, query: Option<(&str, LiteralOptions)>) {
         self.last_match = Some(RegexLastMatch { start: range.start.0, end: range.end.0,
-            continuation_end: range.end.0, modified: false });
+            continuation_end: range.end.0, modified: false,
+            query: query.map(|(q, opts)| (q.to_owned(), opts.match_case, matches!(opts.mode, SearchMode::Regex { dot_matches_newline: true }))) });
     }
 
     pub(crate) fn invalidate(&mut self) {
@@ -272,8 +281,8 @@ pub(crate) fn visit_literal_ranges_in_bytes_cancellable_with_state(bytes: &crate
     if scope.start > scope.end || scope.end > bytes.len() { return Err(SearchError::InvalidSelection); }
     if query.is_empty() { return Ok(()); }
     if matches!(options.mode, SearchMode::Regex { .. }) {
-        return visit_regex_ranges_with_state(bytes, query, None, scope, options,
-            RegexEmptyMode::NotAfterMatch, state, |range, _| visit(range));
+        return visit_regex_ranges_with_state_cancellable(bytes, query, None, scope, options,
+            RegexEmptyMode::NotAfterMatch, state, &mut should_stop, |range, _| visit(range));
     }
     let query = options.mode.decode(query);
     if query.is_empty() { return Ok(()); }
@@ -340,8 +349,11 @@ pub(crate) fn find_incremental_bytes(bytes: &crate::byte_buffer::ByteBuffer, que
     let selected = selection.range();
     if selected.end.0 > bytes.len() { return Err(SearchError::InvalidSelection); }
     if query.is_empty() { return Ok(None); }
-    let from = if backwards { selected.end.0.saturating_sub(usize::from(advance)) }
-        else { selected.start.0.saturating_add(usize::from(advance)).min(bytes.len()) };
+    let from = if backwards {
+        selected.end.0.saturating_sub(usize::from(advance))
+    } else {
+        selected.start.0.saturating_add(usize::from(advance)).min(bytes.len())
+    };
     let to = if backwards { 0 } else { bytes.len() };
     let found = if backwards && from == 0 { None } else {
         bytes.find_literal_bytes(query.as_bytes(), from, to, match_case, false, false).map_err(|_| SearchError::InvalidSelection)?
@@ -401,15 +413,16 @@ fn regex_edits_bytes(bytes: &crate::byte_buffer::ByteBuffer, query: &str, replac
     regex_edits_bytes_with_state(bytes, query, replacement, scope, options, empty_after_nonempty, &mut RegexState::default())
 }
 
-fn regex_forward_capture<'a>(matcher: &'a crate::search_matcher::Matcher, bytes: &'a crate::byte_buffer::ByteBuffer, scope: Range<usize>, allow_empty: bool, allow_empty_at_start: bool, state: &mut RegexState) -> Result<Option<crate::search_matcher::Captures<'a>>, SearchError> {
+fn regex_forward_capture<'a>(matcher: &'a crate::search_matcher::Matcher, bytes: &'a crate::byte_buffer::ByteBuffer, scope: Range<usize>, allow_empty: bool, allow_empty_at_start: bool, state: &mut RegexState, query: Option<(&str, LiteralOptions)>, should_stop: &mut dyn FnMut() -> bool) -> Result<Option<crate::search_matcher::Captures<'a>>, SearchError> {
     let scope = regex_scope(bytes, scope)?;
     let mut start = scope.start;
     while start <= scope.end {
-        let Some(captures) = matcher.captures_in_bytes(bytes, start, scope.end).map_err(SearchError::RegexRuntime)? else { break; };
+        if should_stop() { return Ok(None); }
+        let Some(captures) = matcher.captures_in_bytes_cancellable(bytes, start, scope.end, should_stop).map_err(SearchError::RegexRuntime)? else { break; };
         let Some(found) = captures.get(0) else { break; };
         let range = ByteOffset(found.start())..ByteOffset(found.end());
         if !range.is_empty() || allow_empty && (allow_empty_at_start || range.start.0 > scope.start) {
-            state.found(&range);
+            state.found(&range, query);
             return Ok(Some(captures));
         }
         start = next_regex_position(bytes, range.start.0)?;
@@ -432,7 +445,11 @@ fn regex_ranges_with_state(bytes: &crate::byte_buffer::ByteBuffer, query: &str, 
     Ok(edits)
 }
 
-fn visit_regex_ranges_with_state(bytes: &crate::byte_buffer::ByteBuffer, query: &str, replacement: Option<&str>, scope: Range<usize>, options: LiteralOptions, empty_mode: RegexEmptyMode, state: &mut RegexState, mut visit: impl FnMut(Range<ByteOffset>, String) -> bool) -> Result<(), SearchError> {
+fn visit_regex_ranges_with_state(bytes: &crate::byte_buffer::ByteBuffer, query: &str, replacement: Option<&str>, scope: Range<usize>, options: LiteralOptions, empty_mode: RegexEmptyMode, state: &mut RegexState, visit: impl FnMut(Range<ByteOffset>, String) -> bool) -> Result<(), SearchError> {
+    visit_regex_ranges_with_state_cancellable(bytes, query, replacement, scope, options, empty_mode, state, &mut || false, visit)
+}
+
+fn visit_regex_ranges_with_state_cancellable(bytes: &crate::byte_buffer::ByteBuffer, query: &str, replacement: Option<&str>, scope: Range<usize>, options: LiteralOptions, empty_mode: RegexEmptyMode, state: &mut RegexState, should_stop: &mut dyn FnMut() -> bool, mut visit: impl FnMut(Range<ByteOffset>, String) -> bool) -> Result<(), SearchError> {
     let limit = scope.end;
     if scope.start > scope.end || scope.end > bytes.len() { return Err(SearchError::InvalidSelection); }
     if scope.is_empty() || query.split('\0').next().unwrap_or_default().is_empty() { return Ok(()); }
@@ -440,8 +457,9 @@ fn visit_regex_ranges_with_state(bytes: &crate::byte_buffer::ByteBuffer, query: 
     let matcher = regex_matcher(query, options)?;
     let mut at = scope.start;
     while at <= scope.end {
-        let allow_empty_at_start = !state.is_continuation(at as i128, false) || empty_mode == RegexEmptyMode::All && !state.last_was_empty();
-        let Some(captures) = regex_forward_capture(&matcher, bytes, at..scope.end, empty_mode != RegexEmptyMode::None, allow_empty_at_start, state)? else { break; };
+        if should_stop() { break; }
+        let allow_empty_at_start = !state.is_continuation(at as i128, false, Some((query, options))) || empty_mode == RegexEmptyMode::All && !state.last_was_empty();
+        let Some(captures) = regex_forward_capture(&matcher, bytes, at..scope.end, empty_mode != RegexEmptyMode::None, allow_empty_at_start, state, Some((query, options)), should_stop)? else { break; };
         let Some(found) = captures.get(0) else { break; };
         let range = ByteOffset(found.start())..ByteOffset(found.end());
         if range.end.0 > limit { break; }
@@ -485,8 +503,8 @@ pub(crate) fn regex_replacement_in_bytes_with_target(matcher: &crate::search_mat
     if scope.is_empty() { return Ok(None); }
     state.direction(scope.start as i128, scope.end as i128);
     let limit = scope.end;
-    let allow_empty_at_start = !state.is_continuation(scope.start as i128, false);
-    let Some(captures) = regex_forward_capture(matcher, bytes, scope, true, allow_empty_at_start, state)? else { return Ok(None); };
+    let allow_empty_at_start = !state.is_continuation(scope.start as i128, false, None);
+    let Some(captures) = regex_forward_capture(matcher, bytes, scope, true, allow_empty_at_start, state, None, &mut || false)? else { return Ok(None); };
     let Some(found) = captures.get(0) else { return Ok(None); };
     let range = ByteOffset(found.start())..ByteOffset(found.end());
     if range.end.0 > limit { return Ok(None); }
@@ -498,7 +516,7 @@ pub(crate) fn regex_replacement_in_bytes_with_target(matcher: &crate::search_mat
 
 fn regex_find_with_replacement_bytes(bytes: &crate::byte_buffer::ByteBuffer, query: &str, replacement: Option<&str>, selection: Selection, options: LiteralOptions, backwards: bool, replacing: bool, skip_empty: bool) -> Result<Option<(LiteralMatch, String)>, SearchError> {
     let mut state = RegexState::default();
-    if skip_empty { state.found(&selection.range()); }
+    if skip_empty { state.found(&selection.range(), Some((query, options))); }
     regex_find_with_replacement_bytes_with_state(bytes, query, replacement, selection, options,
         backwards, replacing, skip_empty, &mut state)
 }
@@ -507,7 +525,6 @@ fn regex_find_with_replacement_bytes_with_state(bytes: &crate::byte_buffer::Byte
     let selected = selection.range();
     let from = if backwards { selected.end.0 as i128 - i128::from(!replacing) }
         else if replacing { selected.start.0 as i128 } else { selected.end.0 as i128 };
-    let suppress_empty = from > 0 && bytes.byte(from as usize - 1) == Some(b'\r') && bytes.byte(from as usize) == Some(b'\n');
     let requested_backwards = backwards;
     let first_to = if requested_backwards { 0 } else { bytes.len() as i128 };
     let first_backwards = state.direction(from, first_to);
@@ -517,7 +534,7 @@ fn regex_find_with_replacement_bytes_with_state(bytes: &crate::byte_buffer::Byte
         let current_from = if wrapped { if requested_backwards { bytes.len() as i128 } else { 0 } } else { from };
         let current_to = if wrapped { if requested_backwards { 0 } else { bytes.len() as i128 } } else { first_to };
         let backwards = if wrapped { state.direction(current_from, current_to) } else { first_backwards };
-        let allow_empty_at_start = replacing && !skip_empty || !state.is_continuation(current_from, backwards)
+        let allow_empty_at_start = replacing && !skip_empty || !state.is_continuation(current_from, backwards, Some((query, options)))
             || !skip_empty && !state.last_was_empty();
         let scope = current_from.min(current_to).max(0) as usize..current_from.max(current_to).max(0) as usize;
         let scope = regex_scope(bytes, scope)?;
@@ -528,7 +545,8 @@ fn regex_find_with_replacement_bytes_with_state(bytes: &crate::byte_buffer::Byte
             let Some(captures) = matcher.captures_in_bytes(bytes, start, scope.end).map_err(SearchError::RegexRuntime)? else { break; };
             let Some(found) = captures.get(0) else { break; };
             let range = ByteOffset(found.start())..ByteOffset(found.end());
-            let forbidden = range.is_empty() && (suppress_empty
+            let inside_crlf = range.start.0 > 0 && bytes.byte(range.start.0 - 1) == Some(b'\r') && bytes.byte(range.start.0) == Some(b'\n');
+            let forbidden = range.is_empty() && (inside_crlf
                 || continuation && range.start.0 == if backwards { scope.end } else { scope.start });
             if !forbidden {
                 if !backwards {
@@ -536,7 +554,7 @@ fn regex_find_with_replacement_bytes_with_state(bytes: &crate::byte_buffer::Byte
                         let names = captures.names();
                         regex_replacement_text(&replacement::format(template, &captures, &names))?
                     } else { String::new() };
-                    state.found(&range);
+                    state.found(&range, Some((query, options)));
                     return Ok(Some((LiteralMatch { range, wrapped }, value)));
                 }
                 if best.as_ref().is_none_or(|(previous, _)| range.end > previous.end) {
@@ -550,7 +568,7 @@ fn regex_find_with_replacement_bytes_with_state(bytes: &crate::byte_buffer::Byte
                 let names = captures.names();
                 regex_replacement_text(&replacement::format(template, &captures, &names))?
             } else { String::new() };
-            state.found(&range);
+            state.found(&range, Some((query, options)));
             return Ok(Some((LiteralMatch { range, wrapped }, value)));
         }
         state.last_match = None;

@@ -39,7 +39,13 @@ impl MatrixWindow {
         let tab_width = self.workspace.active_tab_width();
         let document = self.workspace.active().editor.document();
         let current = document.selection().head;
-        let line = options.line.map_or_else(|| document.text_snapshot().byte_to_line_idx(current.0, ropey::LineType::LF_CR), |line| line.saturating_sub(1)).min(document.line_count().saturating_sub(1));
+        let line = options
+            .line
+            .map_or_else(
+                || document.byte_snapshot().line_index(current.0).unwrap_or(0),
+                |line| line.saturating_sub(1),
+            )
+            .min(document.line_count().saturating_sub(1));
         let column = options.column.map_or(0, |column| column.saturating_sub(1));
         let (position, _) = document.position_at_column(crate::editor::ColumnPosition { line, column }, tab_width).map_err(|error| io::Error::other(error.to_string()))?;
         self.workspace.active_mut().editor.select(crate::editor::Selection { anchor: position, head: position }).map_err(|error| io::Error::other(error.to_string()))
@@ -144,7 +150,7 @@ impl MatrixWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if crate::file_access::sandboxed() || completion.is_some() {
+        if crate::file_access::sandboxed() || completion.is_some() || moving.is_some() || options.byte_code_page.is_some() || options.unicode_format.is_some() || options.open_as_document {
             let executor = cx.background_executor().clone();
             self.file_busy = true;
             cx.spawn_in(window, async move |view, cx| {

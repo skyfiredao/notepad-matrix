@@ -272,6 +272,10 @@ impl MatrixWindow {
                 .goto_change(command == ChangeHistoryCommand::Next)
                 .map(|found| {
                     if found {
+                        let caret = self.editor().selection().head.0;
+                        if let Ok(line) = self.editor().document().byte_snapshot().line_index(caret) {
+                            self.ensure_editor_line_visible(line);
+                        }
                         self.editor_follow_caret = true;
                         self.editor_preferred_x = None;
                         self.editor_scroll_remainder = 0.;

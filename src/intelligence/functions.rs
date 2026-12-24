@@ -384,9 +384,9 @@ fn body_end(
     text: &str,
     header: &Range<usize>,
     zones: &[Range<usize>],
-) -> Result<usize, IntelligenceError> {
+) -> Result<Option<usize>, IntelligenceError> {
     if node.attr("openSymbole").is_empty() || node.attr("closeSymbole").is_empty() {
-        return Ok(header.end);
+        return Ok(Some(header.end));
     }
     let open = Pattern::compile(node.attr("openSymbole"))?;
     let close = Pattern::compile(node.attr("closeSymbole"))?;
@@ -406,10 +406,10 @@ fn body_end(
             depth -= 1;
         }
         if depth == 0 {
-            return Ok(symbol.end);
+            return Ok(Some(symbol.end));
         }
     }
-    Ok(text.len())
+    Ok(None)
 }
 
 fn function_extent(
@@ -509,11 +509,11 @@ pub(crate) fn parse(
             if excluded(name.start, &zones) || name.is_empty() {
                 continue;
             }
-            let end = body_end(class, text, &header, &zones)?;
-            scanned.push(header.start..end);
-            if end == text.len() {
+            let Some(end) = body_end(class, text, &header, &zones)? else {
+                scanned.push(header.start..text.len());
                 break;
-            }
+            };
+            scanned.push(header.start..end);
             classes.push(make_symbol(
                 SymbolKind::Class,
                 text,
